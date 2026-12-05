@@ -1,12 +1,19 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"io"
+	"mime"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -20,7 +27,8 @@ import (
 // search and image generation), and web search citations.
 
 var imageMimes = map[string]bool{
-	"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true,
+	"image/png": true, "image/jpeg": true, "image/jpg": true,
+	"image/webp": true, "image/gif": true,
 }
 
 const maxPartBytes = 10 << 20
@@ -88,14 +96,18 @@ func resolveBlocks(ctx context.Context, m *ChatMessage) ([]duck.Block, string) {
 
 func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	if strings.HasPrefix(url, "data:") {
-		mime, b64, ok := splitDataURI(url)
-		if !ok || !imageMimes[mime] {
+		mt, b64, ok := splitDataURI(url)
+		if !ok || !imageMimes[mt] {
 			return duck.Block{}, "image data URI must be png, jpeg, webp or gif"
 		}
-		if err := checkBase64Size(b64); err != "" {
-			return duck.Block{}, err
+		data, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return duck.Block{}, "image data URI is not valid base64"
 		}
-		return duck.Block{Kind: "image", MimeType: mime, DataURI: url}, ""
+		if len(data) > maxPartBytes {
+			return duck.Block{}, "attachment is larger than 10 MB"
+		}
+		return imageBlock(mt, data)
 	}
 	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
 		return duck.Block{}, "image_url must be an http(s) URL or a data URI"
@@ -118,39 +130,84 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	if err != nil || len(data) > maxPartBytes {
 		return duck.Block{}, "image is larger than 10 MB or could not be read"
 	}
-	mime := resp.Header.Get("Content-Type")
-	if i := strings.Index(mime, ";"); i >= 0 {
-		mime = strings.TrimSpace(mime[:i])
+	mt := resp.Header.Get("Content-Type")
+	if i := strings.Index(mt, ";"); i >= 0 {
+		mt = strings.TrimSpace(mt[:i])
 	}
-	if !imageMimes[mime] {
-		mime = http.DetectContentType(data)
+	if !imageMimes[mt] {
+		mt = http.DetectContentType(data)
 	}
-	if !imageMimes[mime] {
+	if !imageMimes[mt] {
 		return duck.Block{}, "image_url did not return a png, jpeg, webp or gif image"
 	}
-	uri := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
-	return duck.Block{Kind: "image", MimeType: mime, DataURI: uri}, ""
+	return imageBlock(mt, data)
+}
+
+// imageBlock builds the upstream image block. The upstream accepts only
+// png and webp — its own web client converts every attached image to one
+// of those before sending — so jpeg and gif are transcoded to png here,
+// mirroring that conversion.
+func imageBlock(mt string, data []byte) (duck.Block, string) {
+	if mt == "image/jpg" {
+		mt = "image/jpeg"
+	}
+	switch mt {
+	case "image/png", "image/webp":
+		uri := "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data)
+		return duck.Block{Kind: "image", MimeType: mt, DataURI: uri}, ""
+	case "image/jpeg", "image/gif":
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			return duck.Block{}, "image could not be decoded"
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			return duck.Block{}, "image could not be converted to png"
+		}
+		uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+		return duck.Block{Kind: "image", MimeType: "image/png", DataURI: uri}, ""
+	}
+	return duck.Block{}, "image must be png, jpeg, webp or gif"
 }
 
 func resolveFile(filename, fileData string) (duck.Block, string) {
 	b64 := fileData
+	mt := ""
 	if strings.HasPrefix(fileData, "data:") {
-		_, rest, ok := splitDataURI(fileData)
+		declared, rest, ok := splitDataURI(fileData)
 		if !ok {
 			return duck.Block{}, "file_data data URI is malformed"
 		}
-		b64 = rest
+		b64, mt = rest, declared
 	}
 	if err := checkBase64Size(b64); err != "" {
 		return duck.Block{}, err
 	}
-	if _, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64)); err != nil {
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil {
 		return duck.Block{}, "file_data must be base64-encoded"
 	}
 	if filename == "" {
 		filename = "document.pdf"
 	}
-	return duck.Block{Kind: "file", MimeType: "application/pdf", Base64: b64, Filename: filename}, ""
+	// The upstream takes the file's true type, as the web client sends
+	// it: the declared data-URI type wins, then the filename extension.
+	if mt == "" {
+		mt = mime.TypeByExtension(path.Ext(filename))
+		if i := strings.Index(mt, ";"); i >= 0 {
+			mt = strings.TrimSpace(mt[:i])
+		}
+	}
+	// The upstream's file support is PDF only (5 MB, free tier), which
+	// its own client enforces at the picker; gate it here with a clear
+	// message instead of forwarding a cryptic upstream rejection.
+	if mt != "application/pdf" {
+		return duck.Block{}, "file attachments must be PDF — the upstream supports only PDF files"
+	}
+	if len(data) > 5<<20 {
+		return duck.Block{}, "file is larger than the upstream's 5 MB limit"
+	}
+	return duck.Block{Kind: "file", MimeType: mt, Base64: b64, Filename: filename}, ""
 }
 
 func splitDataURI(uri string) (mime, b64 string, ok bool) {
