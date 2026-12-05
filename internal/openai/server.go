@@ -126,8 +126,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleResetSession fully rebuilds the upstream session on the operator's
-// request (dashboard key or this endpoint). The client also resets
-// automatically when a chat operation returns status 429.
+// request (dashboard key or this endpoint). It is never called
+// automatically, in particular not in response to an upstream error.
 func (s *Server) handleResetSession(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	gen, err := s.Client.Reset()
