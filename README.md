@@ -52,7 +52,7 @@ print(reply.choices[0].message.content)
 
 ```
 duckapi [--host 127.0.0.1] [--port 8080] [--model gpt-6-luna]
-        [--proxy URL] [--api-key KEY] [--no-tui]
+        [--proxy URL] [--api-key KEY] [--no-tui] [--version]
 ```
 
 | Flag | What it does |
@@ -65,7 +65,7 @@ duckapi [--host 127.0.0.1] [--port 8080] [--model gpt-6-luna]
 | `--no-tui` | Disable the dashboard and log to stdout |
 | `--version` | Print the version and exit |
 
-In the dashboard: `q` quits, `c` clears the log.
+In the dashboard: `q` quits, `c` clears the log, `r` resets the session.
 
 ## Notes
 
