@@ -60,6 +60,7 @@ duckapi [--host 127.0.0.1] [--port 8080] [--model gpt-6-luna]
 | `--proxy` | Proxy for all upstream requests (`http`, `https`, `socks5`); `HTTPS_PROXY` / `HTTP_PROXY` are honoured when unset |
 | `--api-key` | Require `Authorization: Bearer <key>` from clients |
 | `--no-tui` | Disable the dashboard and log to stdout |
+| `--version` | Print the version and exit |
 
 In the dashboard: `q` quits, `c` clears the log.
 
@@ -91,5 +92,3 @@ Releases are built by GitHub Actions: pushing a tag like `v1.0.0` builds every p
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-<p align="center">Made by <a href="https://github.com/Vauth">Vauth</a></p>
