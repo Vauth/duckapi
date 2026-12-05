@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -198,6 +199,27 @@ func New(model, proxy string) (*Client, error) {
 	}, nil
 }
 
+// fallbackDNS serves lookups when the system nameserver is a loopback
+// default — the value Go falls back to when no usable resolv.conf exists,
+// as on Android/Termux, where nothing answers there.
+var fallbackDNS = []string{"1.1.1.1:53", "8.8.8.8:53"}
+
+// dnsDial connects to the configured nameserver, substituting public DNS
+// when that server is 127.0.0.1 or ::1.
+func dnsDial(ctx context.Context, network, address string) (net.Conn, error) {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	if host, _, err := net.SplitHostPort(address); err == nil && (host == "127.0.0.1" || host == "::1") {
+		for _, srv := range fallbackDNS {
+			if conn, err := d.DialContext(ctx, network, srv); err == nil {
+				return conn, nil
+			}
+		}
+	}
+	return d.DialContext(ctx, network, address)
+}
+
+var dnsResolver = &net.Resolver{PreferGo: true, Dial: dnsDial}
+
 // newTransport builds the transport for one session: a Chrome-profile TLS
 // client with its own empty cookie jar.
 func newTransport(proxy string) (tls_client.HttpClient, error) {
@@ -205,6 +227,7 @@ func newTransport(proxy string) (tls_client.HttpClient, error) {
 		tls_client.WithTimeoutSeconds(300),
 		tls_client.WithClientProfile(profiles.Chrome_131),
 		tls_client.WithCookieJar(tls_client.NewCookieJar()),
+		tls_client.WithDialer(net.Dialer{Timeout: 30 * time.Second, Resolver: dnsResolver}),
 	}
 	if proxy != "" {
 		options = append(options, tls_client.WithProxyUrl(proxy))
