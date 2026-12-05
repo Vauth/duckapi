@@ -18,6 +18,8 @@ Point any OpenAI client at duckapi and chat with the models Duck.ai offers — G
 - **Built-in tools** — Duck.ai's own web search and image generation, declared with the OpenAI built-in tool types (`{"type": "web_search"}`, `{"type": "image_generation"}`) and forced with `tool_choice`; search results come back as `url_citation` annotations, generated images as inline markdown images in the reply
 - **Reasoning effort** — the standard `reasoning_effort` field switches between the service's Fast and Reasoning modes
 - **Tool calling** — function `tools` and `tool_choice` (auto, none, required, forced), with full tool-result round trips
+- **JSON mode** — `response_format` with `json_object` or `json_schema`, validated before it reaches the client
+- **Shaped replies** — `stop` sequences, `max_tokens` / `max_completion_tokens` and `n` (up to 5) are honoured with the matching finish reasons, in streaming and plain replies alike
 - **Live model list** — models are read from Duck.ai at runtime, never hardcoded
 - **Terminal dashboard** — live request log, success / failure / tool-call counters and average latency, sized to the terminal: full stat boxes on a desktop, a compact layout on a phone (Termux); plain log output when not in a terminal
 - **Runs anywhere** — a single static binary for Linux, Windows and macOS, amd64 and arm64 (Termux included); the anti-bot challenge is solved by an embedded JavaScript engine, the transport uses a Chrome TLS fingerprint
@@ -69,7 +71,9 @@ In the dashboard: `q` quits, `c` clears the log.
 
 - **Function tool calling is emulated at the gateway.** The upstream endpoint doesn't accept tool definitions, so duckapi describes the tools to the model with an exact JSON reply contract and converts a conforming reply into OpenAI `tool_calls`, with one corrective retry if the model first declines. Strong instruction-following models work best. The built-in tools above are the service's own and are not emulated.
 - **Reasoning effort has two gears upstream** — Fast and Reasoning. `reasoning_effort` maps `none` to Fast and `minimal` / `low` / `medium` / `high` to Reasoning.
-- **Token usage is estimated** from the text — the upstream service doesn't report token counts.
+- **Token usage is estimated** from the text with a word-based estimator — the upstream service doesn't report token counts.
+- **JSON mode is emulated the same way** — an instruction asks for a bare JSON reply and the gateway validates it, with one corrective retry; if the model still doesn't produce valid JSON the request fails with an error rather than returning invalid JSON. With `json_schema` the schema is passed to the model; validation guarantees valid JSON, not schema conformance. Function tools take precedence when both are requested.
+- **Upstream refusals are named plainly** — a rate-limit hit returns a 429 whose message gives the daily-limit reset (midnight UTC) with a matching `Retry-After` header, and a 451 is returned as-is with a message explaining that Duck.ai does not serve the current network.
 - Sampling parameters (`temperature`, `top_p`, …) are accepted per the OpenAI schema; the upstream service doesn't expose them, so they don't change generation.
 - Attachments are inlined into the request (the service takes them embedded, never linked), so an `image_url` pointing to a remote file is downloaded by the gateway first. Attachments are capped at 10 MB.
 

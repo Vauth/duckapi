@@ -210,11 +210,11 @@ type ErrorDetail struct {
 }
 
 func estimateTokens(text string) int {
-	if text == "" {
-		return 0
+	n := 0
+	for _, w := range strings.Fields(text) {
+		n += 1 + (len([]rune(w))-1)/5
 	}
-	n := (len([]rune(text)) + 3) / 4
-	if n < 1 {
+	if n == 0 && text != "" {
 		return 1
 	}
 	return n

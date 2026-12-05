@@ -120,13 +120,21 @@ type Options struct {
 	OnImage func(string)
 }
 
-// Error is the only error type the client returns.
-type Error struct{ Msg string }
+// Error is the only error type the client returns. Status carries the
+// upstream HTTP status when the error came from an upstream response.
+type Error struct {
+	Msg    string
+	Status int
+}
 
 func (e *Error) Error() string { return e.Msg }
 
 func errf(format string, args ...any) *Error {
 	return &Error{Msg: fmt.Sprintf(format, args...)}
+}
+
+func errStatus(status int, format string, args ...any) *Error {
+	return &Error{Msg: fmt.Sprintf(format, args...), Status: status}
 }
 
 // Client is a Duck.ai session. It is safe for concurrent use; calls are
@@ -350,7 +358,7 @@ func (c *Client) refresh(ctx context.Context) error {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return errf("status endpoint returned %d", resp.StatusCode)
+		return errStatus(resp.StatusCode, "status endpoint returned %d", resp.StatusCode)
 	}
 	if v := resp.Header.Get("x-vqd-4"); v != "" {
 		c.vqd4 = v
@@ -578,7 +586,7 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 		if resp.StatusCode != 200 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
-			return nil, errf("chat endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			return nil, errStatus(resp.StatusCode, "chat endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 		}
 		if v := resp.Header.Get("x-vqd-4"); v != "" {
 			c.vqd4 = v
@@ -712,7 +720,7 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, errf("models endpoint returned %d", resp.StatusCode)
+		return nil, errStatus(resp.StatusCode, "models endpoint returned %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {

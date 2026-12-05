@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -165,8 +167,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	ids, err := s.models(r.Context())
 	if err != nil {
-		s.emit(Event{Time: start, Method: "GET", Path: "/v1/models", Status: 502, Latency: time.Since(start), Err: err.Error()})
-		writeError(w, http.StatusBadGateway, "upstream model list unavailable: "+err.Error(), "api_error", "", "")
+		status, emsg, typ, code := upstreamError(err)
+		if status == http.StatusBadGateway {
+			emsg = "upstream model list unavailable: " + err.Error()
+		}
+		s.emit(Event{Time: start, Method: "GET", Path: "/v1/models", Status: status, Latency: time.Since(start), Err: err.Error()})
+		writeError(w, status, emsg, typ, code, "")
 		return
 	}
 	list := ModelList{Object: "list", Data: make([]Model, 0, len(ids))}
@@ -182,8 +188,12 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ids, err := s.models(r.Context())
 	if err != nil {
-		s.emit(Event{Time: start, Method: "GET", Path: "/v1/models/" + id, Status: 502, Latency: time.Since(start), Err: err.Error()})
-		writeError(w, http.StatusBadGateway, "upstream model list unavailable: "+err.Error(), "api_error", "", "")
+		status, emsg, typ, code := upstreamError(err)
+		if status == http.StatusBadGateway {
+			emsg = "upstream model list unavailable: " + err.Error()
+		}
+		s.emit(Event{Time: start, Method: "GET", Path: "/v1/models/" + id, Status: status, Latency: time.Since(start), Err: err.Error()})
+		writeError(w, status, emsg, typ, code, "")
 		return
 	}
 	for _, m := range ids {
@@ -198,18 +208,42 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 }
 
 // upstreamError maps a client error to an HTTP status and OpenAI error type.
-func upstreamError(err error) (int, string, string) {
+// upstreamError maps a client error to an HTTP status, a client-facing
+// message, and the OpenAI error type and code. Upstream refusals are
+// named plainly: 451 means the service does not serve this network, and
+// a persistent 429 is the rate limit (the daily limit resets at
+// midnight UTC).
+func upstreamError(err error) (int, string, string, string) {
 	msg := err.Error()
+	var de *duck.Error
+	if errors.As(err, &de) {
+		switch de.Status {
+		case 451:
+			return 451, "Duck.ai is unavailable from this network: the upstream returned 451 (unavailable for legal reasons), so the service does not serve this region or egress. A proxy or a different network is required.", "api_error", "upstream_unavailable"
+		case 429:
+			return 429, msg + " — upstream rate limit; if this is the daily limit, it resets at midnight UTC", "rate_limit_error", "rate_limit_exceeded"
+		case 404:
+			return 404, msg, "invalid_request_error", "model_not_found"
+		case 400:
+			return 400, msg, "invalid_request_error", ""
+		}
+	}
 	switch {
 	case strings.Contains(msg, "returned 429"):
-		return http.StatusTooManyRequests, "rate_limit_error", "rate_limit_exceeded"
+		return 429, msg, "rate_limit_error", "rate_limit_exceeded"
 	case strings.Contains(msg, "returned 404"):
-		return http.StatusNotFound, "invalid_request_error", "model_not_found"
+		return 404, msg, "invalid_request_error", "model_not_found"
 	case strings.Contains(msg, "returned 400"):
-		return http.StatusBadRequest, "invalid_request_error", ""
-	default:
-		return http.StatusBadGateway, "api_error", ""
+		return 400, msg, "invalid_request_error", ""
 	}
+	return 502, msg, "api_error", ""
+}
+
+// secondsToUTCMidnight is the Retry-After value for the daily limit.
+func secondsToUTCMidnight() int {
+	now := time.Now().UTC()
+	next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+	return int(time.Until(next).Seconds())
 }
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -272,6 +306,53 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			sysText = instr
 		}
 	}
+	stops, stopErr := parseStops(req.Stop)
+	if stopErr != "" {
+		event.Status = http.StatusBadRequest
+		event.Err = stopErr
+		writeError(w, http.StatusBadRequest, stopErr, "invalid_request_error", "", "stop")
+		return
+	}
+	rf, rfErr := parseResponseFormat(req.ResponseFormat)
+	if rfErr != "" {
+		event.Status = http.StatusBadRequest
+		event.Err = rfErr
+		writeError(w, http.StatusBadRequest, rfErr, "invalid_request_error", "", "response_format")
+		return
+	}
+	maxTok := 0
+	if req.MaxCompletionTokens != nil {
+		maxTok = *req.MaxCompletionTokens
+	} else if req.MaxTokens != nil {
+		maxTok = *req.MaxTokens
+	}
+	if maxTok < 0 || (maxTok == 0 && (req.MaxTokens != nil || req.MaxCompletionTokens != nil)) {
+		event.Status = http.StatusBadRequest
+		event.Err = "max_tokens must be positive"
+		writeError(w, http.StatusBadRequest, "max_tokens must be a positive integer", "invalid_request_error", "", "max_tokens")
+		return
+	}
+	count := 1
+	if req.N != nil {
+		count = *req.N
+	}
+	if count < 1 || count > 5 {
+		event.Status = http.StatusBadRequest
+		event.Err = "n out of range"
+		writeError(w, http.StatusBadRequest, "n must be between 1 and 5", "invalid_request_error", "", "n")
+		return
+	}
+	// JSON mode is emulated like tool calling (see chatForJSON); function
+	// tools take precedence when both are requested.
+	jsonMode := rf.active() && !toolsActive
+	if jsonMode {
+		instr := jsonInstruction(rf)
+		if sysText != "" {
+			sysText += "\n\n" + instr
+		} else {
+			sysText = instr
+		}
+	}
 	if sysText != "" {
 		messages = applySystem(sysText, messages)
 	}
@@ -283,26 +364,56 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, opts, inputText, &event)
+		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, opts, inputText, &event, rf, stops, maxTok, count)
 		return
 	}
 
-	var res *duck.Result
-	if toolsActive {
-		res, err = s.chatForTools(r.Context(), model, messages, fnTools, opts)
-	} else {
-		res, err = s.Client.Chat(r.Context(), model, messages, opts)
+	acquire := func() (*duck.Result, error) {
+		switch {
+		case jsonMode:
+			return s.chatForJSON(r.Context(), model, messages, rf, opts)
+		case toolsActive:
+			return s.chatForTools(r.Context(), model, messages, fnTools, opts)
+		default:
+			return s.Client.Chat(r.Context(), model, messages, opts)
+		}
 	}
-	if err != nil {
-		status, typ, code := upstreamError(err)
-		event.Status = status
-		event.Err = err.Error()
-		writeError(w, status, err.Error(), typ, code, "")
-		return
+	// JSON replies are never shaped: cutting one would break the JSON.
+	shapeStops, shapeMax := stops, maxTok
+	if jsonMode {
+		shapeStops, shapeMax = nil, 0
+	}
+	var choices []Choice
+	var total Usage
+	for i := 0; i < count; i++ {
+		res, err := acquire()
+		if err != nil {
+			status, emsg, typ, code := upstreamError(err)
+			event.Status = status
+			event.Err = err.Error()
+			if status == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
+			}
+			writeError(w, status, emsg, typ, code, "")
+			return
+		}
+		one := buildCompletion(model, res, fnTools, toolsActive, inputText, &event, shapeStops, shapeMax)
+		choice := one.Choices[0]
+		choice.Index = i
+		choices = append(choices, choice)
+		total.PromptTokens += one.Usage.PromptTokens
+		total.CompletionTokens += one.Usage.CompletionTokens
+		total.TotalTokens += one.Usage.TotalTokens
 	}
 	event.Status = http.StatusOK
-	resp := buildCompletion(model, res, fnTools, toolsActive, inputText, &event)
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, &ChatCompletion{
+		ID:      newID("chatcmpl"),
+		Object:  "chat.completion",
+		Created: time.Now().Unix(),
+		Model:   model,
+		Choices: choices,
+		Usage:   &total,
+	})
 }
 
 // chatForTools runs a tools-active chat. If the model declines to use an
@@ -330,11 +441,51 @@ func (s *Server) chatForTools(ctx context.Context, model string, messages []duck
 	return res2, nil
 }
 
+// chatForJSON runs a JSON-mode chat. The upstream has no JSON mode, so
+// it is emulated like tool calling: an instruction asks for a bare JSON
+// reply, the reply is validated, and the model gets one corrective
+// retry before the gateway reports the failure.
+func (s *Server) chatForJSON(ctx context.Context, model string, messages []duck.Message, rf respFormat, opts duck.Options) (*duck.Result, error) {
+	res, err := s.Client.Chat(ctx, model, messages, opts)
+	if err != nil {
+		return nil, err
+	}
+	if cand, ok := jsonReplyOf(res, rf); ok {
+		res.Text = cand
+		res.Citations = nil
+		return res, nil
+	}
+	nudge := "Your previous reply was not valid JSON. Reply with ONLY the JSON value and no other text."
+	messages2 := make([]duck.Message, 0, len(messages)+2)
+	messages2 = append(messages2, messages...)
+	messages2 = append(messages2,
+		duck.Message{Role: "assistant", Content: res.Text},
+		duck.Message{Role: "user", Content: nudge},
+	)
+	res2, err := s.Client.Chat(ctx, model, messages2, opts)
+	if err != nil {
+		return nil, err
+	}
+	if cand, ok := jsonReplyOf(res2, rf); ok {
+		res2.Text = cand
+		res2.Citations = nil
+		return res2, nil
+	}
+	return nil, errors.New("the model did not return valid JSON after a retry")
+}
+
+// jsonReplyOf extracts the validated JSON value from a result, with any
+// citation markers stripped first.
+func jsonReplyOf(res *duck.Result, rf respFormat) (string, bool) {
+	text, _ := applyCitations(res.Text, res.Citations)
+	return validJSONReply(text, rf)
+}
+
 // buildCompletion converts an upstream result into a chat completion,
 // applying tool-call detection when function tools are active, converting
 // web search citations to annotations, and appending generated images to
 // the content as markdown.
-func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive bool, inputText string, event *Event) *ChatCompletion {
+func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive bool, inputText string, event *Event, stops []string, maxTok int) *ChatCompletion {
 	id := newID("chatcmpl")
 	created := time.Now().Unix()
 
@@ -351,6 +502,12 @@ func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive b
 	}
 	if finish != "tool_calls" {
 		text, anns := applyCitations(res.Text, res.Citations)
+		if len(stops) > 0 || maxTok > 0 {
+			var fr string
+			text, fr = shapeText(text, stops, maxTok)
+			finish = fr
+			anns = dropAnnsPast(anns, len([]rune(text)))
+		}
 		content = text
 		for _, img := range res.Images {
 			content += imageMarkdown(img)
@@ -454,7 +611,7 @@ func applySystem(sysText string, messages []duck.Message) []duck.Message {
 // emitted; otherwise deltas are forwarded live, with upstream citation
 // markers converted to annotations and generated images delivered as
 // markdown content deltas.
-func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, opts duck.Options, inputText string, event *Event) {
+func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, opts duck.Options, inputText string, event *Event, rf respFormat, stops []string, maxTok int, count int) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		event.Status = http.StatusInternalServerError
@@ -505,13 +662,120 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 		return u
 	}
 
+	jsonMode := rf.active() && !toolsActive
+	acquire := func() (*duck.Result, error) {
+		switch {
+		case jsonMode:
+			return s.chatForJSON(r.Context(), model, messages, rf, opts)
+		case toolsActive:
+			return s.chatForTools(r.Context(), model, messages, fnTools, opts)
+		default:
+			return s.Client.Chat(r.Context(), model, messages, opts)
+		}
+	}
+	fail := func(err error) {
+		status, emsg, typ, code := upstreamError(err)
+		event.Status = status
+		event.Err = err.Error()
+		if status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", strconv.Itoa(secondsToUTCMidnight()))
+		}
+		writeError(w, status, emsg, typ, code, "")
+	}
+
+	if count > 1 {
+		results := make([]*duck.Result, 0, count)
+		for i := 0; i < count; i++ {
+			res, err := acquire()
+			if err != nil {
+				fail(err)
+				return
+			}
+			results = append(results, res)
+		}
+		event.Status = http.StatusOK
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		var completionAll strings.Builder
+		for i, res := range results {
+			c := base()
+			c.Choices = []ChunkChoice{{Index: i, Delta: ChunkDelta{Role: "assistant"}}}
+			send(c)
+			finish := "stop"
+			if calls, ok := parseToolCalls(res.Text, fnTools); ok && toolsActive {
+				event.ToolCall = true
+				deltas := make([]ChunkToolCall, len(calls))
+				for j, call := range calls {
+					deltas[j] = ChunkToolCall{Index: j, ID: call.ID, Type: "function", Function: call.Function}
+				}
+				c := base()
+				c.Choices = []ChunkChoice{{Index: i, Delta: ChunkDelta{ToolCalls: deltas}}}
+				send(c)
+				completionAll.WriteString(mustJSON(calls))
+				finish = "tool_calls"
+			} else {
+				content, anns := applyCitations(res.Text, res.Citations)
+				if !jsonMode && (len(stops) > 0 || maxTok > 0) {
+					content, finish = shapeText(content, stops, maxTok)
+					anns = dropAnnsPast(anns, len([]rune(content)))
+				}
+				for _, img := range res.Images {
+					content += imageMarkdown(img)
+				}
+				if len(res.Builtins) > 0 {
+					event.ToolCall = true
+				}
+				for _, piece := range splitRunes(content, 80) {
+					c := base()
+					c.Choices = []ChunkChoice{{Index: i, Delta: ChunkDelta{Content: piece}}}
+					send(c)
+				}
+				if len(anns) > 0 {
+					c := base()
+					c.Choices = []ChunkChoice{{Index: i, Delta: ChunkDelta{Annotations: anns}}}
+					send(c)
+				}
+				completionAll.WriteString(content)
+			}
+			fin := base()
+			fin.Choices = []ChunkChoice{{Index: i, Delta: ChunkDelta{}, FinishReason: &finish}}
+			send(fin)
+		}
+		if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
+			u := base()
+			u.Choices = []ChunkChoice{}
+			u.Usage = usage(completionAll.String())
+			send(u)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+		return
+	}
+
+	if jsonMode {
+		res, err := acquire()
+		if err != nil {
+			fail(err)
+			return
+		}
+		event.Status = http.StatusOK
+		startStream()
+		for _, piece := range splitRunes(res.Text, 80) {
+			c := base()
+			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: piece}}}
+			send(c)
+		}
+		finishStream("stop", usage(res.Text))
+		return
+	}
+
 	if toolsActive {
 		res, err := s.chatForTools(r.Context(), model, messages, fnTools, opts)
 		if err != nil {
-			status, typ, code := upstreamError(err)
-			event.Status = status
-			event.Err = err.Error()
-			writeError(w, status, err.Error(), typ, code, "")
+			fail(err)
 			return
 		}
 		event.Status = http.StatusOK
@@ -529,6 +793,11 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 			return
 		}
 		content, anns := applyCitations(res.Text, res.Citations)
+		finish := "stop"
+		if len(stops) > 0 || maxTok > 0 {
+			content, finish = shapeText(content, stops, maxTok)
+			anns = dropAnnsPast(anns, len([]rune(content)))
+		}
 		for _, img := range res.Images {
 			content += imageMarkdown(img)
 		}
@@ -545,19 +814,21 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Annotations: anns}}}
 			send(c)
 		}
-		finishStream("stop", usage(content))
+		finishStream(finish, usage(content))
 		return
 	}
 
 	started := false
 	var emitted strings.Builder
 	filter := &citationFilter{}
+	shaper := &shapeFilter{stops: stops, maxTok: maxTok}
 	opts.OnDelta = func(delta string) {
 		if !started {
 			started = true
 			startStream()
 		}
 		out := filter.feed(delta)
+		out = shaper.feed(out)
 		if out == "" {
 			return
 		}
@@ -579,23 +850,28 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 	}
 	res, err := s.Client.Chat(r.Context(), model, messages, opts)
 	if err != nil && !started {
-		status, typ, code := upstreamError(err)
-		event.Status = status
-		event.Err = err.Error()
-		writeError(w, status, err.Error(), typ, code, "")
+		fail(err)
 		return
 	}
 	if !started {
 		startStream()
 	}
 	if tail := filter.flush(); tail != "" {
+		if out := shaper.feed(tail); out != "" {
+			emitted.WriteString(out)
+			c := base()
+			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: out}}}
+			send(c)
+		}
+	}
+	if tail := shaper.flush(); tail != "" {
 		emitted.WriteString(tail)
 		c := base()
 		c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: tail}}}
 		send(c)
 	}
 	if res != nil {
-		if anns := filter.annotations(res.Citations); len(anns) > 0 {
+		if anns := dropAnnsPast(filter.annotations(res.Citations), len([]rune(emitted.String()))); len(anns) > 0 {
 			c := base()
 			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Annotations: anns}}}
 			send(c)
@@ -608,7 +884,11 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 	if err != nil {
 		event.Err = err.Error()
 	}
-	finishStream("stop", usage(emitted.String()))
+	finish := "stop"
+	if shaper.finish != "" {
+		finish = shaper.finish
+	}
+	finishStream(finish, usage(emitted.String()))
 }
 
 func splitRunes(s string, n int) []string {
