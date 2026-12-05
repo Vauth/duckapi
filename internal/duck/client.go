@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,6 +30,8 @@ const (
 	StatusURL = Base + "/duckchat/v1/status"
 	ChatURL   = Base + "/duckchat/v1/chat"
 	ModelsURL = Base + "/duckchat/v1/models"
+
+	sessionResetStatus = 429
 
 	UserAgent    = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 	secCHUA      = `"Chromium";v="131", "Google Chrome";v="131", "Not_A Brand";v="24"`
@@ -50,7 +53,7 @@ var headerOrder = []string{
 }
 
 var retryStatuses = map[int]bool{
-	401: true, 403: true, 418: true, 429: true,
+	401: true, 403: true, 418: true,
 	500: true, 502: true, 503: true, 504: true,
 }
 
@@ -120,8 +123,8 @@ type Options struct {
 	OnImage func(string)
 }
 
-// Error is the only error type the client returns. Status carries the
-// upstream HTTP status when the error came from an upstream response.
+// Error is the client's structured error type. Status carries the upstream
+// HTTP status when the error came from an upstream response.
 type Error struct {
 	Msg    string
 	Status int
@@ -135,6 +138,11 @@ func errf(format string, args ...any) *Error {
 
 func errStatus(status int, format string, args ...any) *Error {
 	return &Error{Msg: fmt.Sprintf(format, args...), Status: status}
+}
+
+func shouldResetSession(err error) bool {
+	var upstreamErr *Error
+	return errors.As(err, &upstreamErr) && upstreamErr.Status == sessionResetStatus
 }
 
 // Client is a Duck.ai session. It is safe for concurrent use; calls are
@@ -210,11 +218,15 @@ func newTransport(proxy string) (tls_client.HttpClient, error) {
 
 // Reset fully rebuilds the session in place: fresh transport and cookie
 // jar, fresh keypair, and all session state cleared, so the next call
-// behaves exactly like a freshly started client. Manual only — nothing
-// in the client calls it in response to an upstream error.
+// behaves exactly like a freshly started client.
 func (c *Client) Reset() (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.resetLocked()
+}
+
+// resetLocked rebuilds the session. The caller must hold c.mu.
+func (c *Client) resetLocked() (int, error) {
 	hc, err := newTransport(c.proxy)
 	if err != nil {
 		return c.generation, err
@@ -288,11 +300,11 @@ var (
 )
 
 // warmup reads the live front-end version and the challenge environment
-// strings from the site's own bundle. Failures are non-fatal: the values
-// have working defaults and are re-read on the next attempt.
-func (c *Client) warmup(ctx context.Context) {
+// strings from the site's own bundle. Failures are non-fatal except for a
+// 429 response, which requires rebuilding the session.
+func (c *Client) warmup(ctx context.Context) error {
 	if c.feVersion != "" {
-		return
+		return nil
 	}
 	h := c.baseHeaders()
 	h.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
@@ -301,12 +313,16 @@ func (c *Client) warmup(ctx context.Context) {
 	h.Set("sec-fetch-site", "none")
 	resp, err := c.get(ctx, Base+"/", h)
 	if err != nil {
-		return
+		return nil
+	}
+	if resp.StatusCode == sessionResetStatus {
+		resp.Body.Close()
+		return errStatus(resp.StatusCode, "warmup endpoint returned %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
-		return
+		return nil
 	}
 	html := string(body)
 	if m := reVersionTag.FindStringSubmatch(html); m != nil {
@@ -325,12 +341,16 @@ func (c *Client) warmup(ctx context.Context) {
 	h.Set("sec-fetch-site", "same-origin")
 	resp, err = c.get(ctx, Base+"/dist/duckai-dist/"+c.bundle, h)
 	if err != nil {
-		return
+		return nil
+	}
+	if resp.StatusCode == sessionResetStatus {
+		resp.Body.Close()
+		return errStatus(resp.StatusCode, "warmup bundle endpoint returned %d", resp.StatusCode)
 	}
 	body, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil || resp.StatusCode != 200 {
-		return
+		return nil
 	}
 	if m := reCSP.FindString(string(body)); m != "" {
 		c.csp = m
@@ -338,6 +358,7 @@ func (c *Client) warmup(ctx context.Context) {
 	if m := reSandbox.FindString(string(body)); m != "" {
 		c.sandbox = m
 	}
+	return nil
 }
 
 // refresh fetches a fresh challenge from the status endpoint and solves it.
@@ -486,13 +507,24 @@ type chatBody struct {
 }
 
 // Chat sends the conversation and returns the reply with anything the
-// upstream built-in tools produced. A single automatic retry with a fresh
-// challenge covers transient rejections and server errors, as long as no
-// output was streamed yet.
+// upstream built-in tools produced. A 429 response triggers one full session
+// reset and operation retry. Other transient rejections and server errors get
+// one retry with a fresh challenge, as long as no output was streamed yet.
 func (c *Client) Chat(ctx context.Context, model string, messages []Message, opts Options) (*Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	res, err := c.chatLocked(ctx, model, messages, opts)
+	if !shouldResetSession(err) {
+		return res, err
+	}
+	if _, resetErr := c.resetLocked(); resetErr != nil {
+		return nil, fmt.Errorf("session reset failed after upstream error: %w", errors.Join(err, resetErr))
+	}
+	return c.chatLocked(ctx, model, messages, opts)
+}
+
+func (c *Client) chatLocked(ctx context.Context, model string, messages []Message, opts Options) (*Result, error) {
 	if model == "" {
 		model = c.model
 	}
@@ -501,7 +533,9 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 		reasoning = "none"
 	}
 	c.hasJourney = false
-	c.warmup(ctx)
+	if err := c.warmup(ctx); err != nil {
+		return nil, err
+	}
 	if err := c.refresh(ctx); err != nil {
 		return nil, err
 	}
@@ -604,7 +638,9 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 func (c *Client) retryRefresh(ctx context.Context) error {
 	c.hash1 = ""
 	if c.feVersion == "" {
-		c.warmup(ctx)
+		if err := c.warmup(ctx); err != nil {
+			return err
+		}
 	}
 	return c.refresh(ctx)
 }
@@ -712,6 +748,10 @@ func strOf(v any) string {
 func (c *Client) Models(ctx context.Context) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.modelsLocked(ctx)
+}
+
+func (c *Client) modelsLocked(ctx context.Context) ([]string, error) {
 	h := c.baseHeaders()
 	h.Set("Accept", "application/json")
 	resp, err := c.get(ctx, ModelsURL, h)
