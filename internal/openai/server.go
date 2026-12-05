@@ -554,6 +554,7 @@ func mustJSON(v any) string {
 // the form the upstream conversation takes.
 func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Message, sysText string, errMsg string) {
 	var systems []string
+	totalImages := 0
 	for _, m := range msgs {
 		switch m.Role {
 		case "system", "developer":
@@ -582,6 +583,14 @@ func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Messag
 			blocks, errStr := resolveBlocks(ctx, &m)
 			if errStr != "" {
 				return nil, "", errStr
+			}
+			for _, b := range blocks {
+				if b.Kind == "image" {
+					totalImages++
+				}
+			}
+			if totalImages > 5 {
+				return nil, "", "a conversation can carry at most 5 images in total (upstream limit)"
 			}
 			out = append(out, duck.Message{Role: "user", Blocks: blocks})
 		}

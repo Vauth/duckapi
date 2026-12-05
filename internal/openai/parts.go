@@ -65,11 +65,16 @@ func resolveBlocks(ctx context.Context, m *ChatMessage) ([]duck.Block, string) {
 		return nil, "content must be a string or an array of content parts"
 	}
 	blocks := make([]duck.Block, 0, len(parts))
+	images := 0
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
 			blocks = append(blocks, duck.Block{Kind: "text", Text: p.Text})
 		case "image_url":
+			images++
+			if images > 3 {
+				return nil, "a message can carry at most 3 images (upstream limit)"
+			}
 			if p.ImageURL == nil || p.ImageURL.URL == "" {
 				return nil, "image_url part is missing its url"
 			}

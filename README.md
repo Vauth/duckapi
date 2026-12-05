@@ -14,7 +14,7 @@ Point any OpenAI client at duckapi and chat with the models Duck.ai offers — G
 
 - **OpenAI-compatible API** — `POST /v1/chat/completions` and `GET /v1/models`, shaped after the OpenAI API reference, so existing OpenAI code and tools work unchanged
 - **Streaming** — live token streaming, including usage chunks with `stream_options.include_usage`
-- **Images and files in chat** — `image_url` content parts (http(s) URL or data URI; PNG, JPEG, WebP, GIF) and `file` parts (PDF), forwarded to the model as attachments
+- **Images and files in chat** — `image_url` content parts (http(s) URL or data URI; PNG, JPEG, WebP, GIF — JPEG and GIF are converted to PNG by the gateway, mirroring the Duck.ai web client, since the upstream accepts only PNG/WebP) and `file` parts (PDF only), forwarded to the model as attachments
 - **Built-in tools** — Duck.ai's own web search and image generation, declared with the OpenAI built-in tool types (`{"type": "web_search"}`, `{"type": "image_generation"}`) and forced with `tool_choice`; search results come back as `url_citation` annotations, generated images as inline markdown images in the reply
 - **Reasoning effort** — the standard `reasoning_effort` field switches between the service's Fast and Reasoning modes
 - **Tool calling** — function `tools` and `tool_choice` (auto, none, required, forced), with full tool-result round trips
@@ -75,7 +75,15 @@ In the dashboard: `q` quits, `c` clears the log, `r` resets the session.
 - **JSON mode is emulated the same way** — an instruction asks for a bare JSON reply and the gateway validates it, with one corrective retry; if the model still doesn't produce valid JSON the request fails with an error rather than returning invalid JSON. With `json_schema` the schema is passed to the model; validation guarantees valid JSON, not schema conformance. Function tools take precedence when both are requested.
 - **Upstream refusals are named plainly** — a rate-limit hit returns a 429 whose message gives the daily-limit reset (midnight UTC) with a matching `Retry-After` header, and a 451 is returned as-is with a message explaining that Duck.ai does not serve the current network.
 - Sampling parameters (`temperature`, `top_p`, …) are accepted per the OpenAI schema; the upstream service doesn't expose them, so they don't change generation.
-- Attachments are inlined into the request (the service takes them embedded, never linked), so an `image_url` pointing to a remote file is downloaded by the gateway first. Attachments are capped at 10 MB.
+- Attachments are inlined into the request (the service takes them embedded, never linked), so an `image_url` pointing to a remote file is downloaded by the gateway first. See Limits for the size and count caps.
+
+## Limits
+
+- **Daily budget** — Duck.ai's free anonymous usage carries a daily budget that resets at midnight UTC. duckapi is anonymous usage and spends from the same budget; when it is spent, requests return a 429 until the reset.
+- **Images** — at most 3 per message and 5 across a conversation (upstream limits, enforced by the gateway with a clear error), each capped at 10 MB. PNG and WebP are sent as-is; JPEG and GIF are converted to PNG first, as the Duck.ai web client does — the upstream accepts only PNG/WebP images.
+- **Files** — PDF only, at most 5 MB per file (enforced by the gateway); the upstream also allows at most 3 files and 15 pages per file on the free tier.
+- **One session** — the gateway holds a single upstream session, so chats are answered one at a time; a concurrent chat waits for the one before it.
+- **Restricted model** — `claude-sonnet-5-5` appears in the live model list but is restricted by the upstream itself and returns its 404.
 
 ## Build from source
 
