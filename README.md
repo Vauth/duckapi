@@ -1,4 +1,4 @@
-# duckapi
+<h1 align="center">duckapi</h1>
 
 <p align="center">
   <b>An OpenAI-compatible API for Duck.ai — one Go binary. No Node, no Python, no browser.</b>
