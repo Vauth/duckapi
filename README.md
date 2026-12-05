@@ -31,6 +31,7 @@ Point any OpenAI client at duckapi and chat with the models Duck.ai offers — G
 Download the binary for your device from [Releases](https://github.com/Vauth/duckapi/releases), then run it:
 
 ```bash
+chmod +x duckapi-linux-amd64
 ./duckapi-linux-amd64
 ```
 

@@ -34,7 +34,7 @@ func run() error {
 		return err
 	}
 	if cfg.Version {
-		fmt.Println("duckapi", version)
+		fmt.Println("duckapi", version, "— https://github.com/Vauth/duckapi")
 		return nil
 	}
 	client, err := duck.New(cfg.Model, cfg.Proxy)
