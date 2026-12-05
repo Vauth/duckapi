@@ -220,7 +220,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	event.Model = model
 
-	prompt, history, sysText, errMsg := convertMessages(req.Messages)
+	reasoning, reasonErr := mapReasoning(req.ReasoningEffort)
+	if reasonErr != "" {
+		event.Status = http.StatusBadRequest
+		event.Err = reasonErr
+		writeError(w, http.StatusBadRequest, reasonErr, "invalid_request_error", "", "reasoning_effort")
+		return
+	}
+
+	messages, sysText, errMsg := convertMessages(r.Context(), req.Messages)
 	if errMsg != "" {
 		event.Status = http.StatusBadRequest
 		event.Err = errMsg
@@ -228,11 +236,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Tool calling (gateway emulation; see tools.go).
+	// Function tools are emulated at the gateway (see tools.go); the
+	// upstream built-in tools (web search, image generation) are declared
+	// with OpenAI built-in tool types and can be forced with tool_choice.
+	fnTools, _, _ := splitTools(req.Tools)
+	forceBuiltin := forcedBuiltin(&req)
 	mode, forced := resolveToolChoice(&req)
-	toolsActive := len(req.Tools) > 0 && mode != choiceNone
+	toolsActive := len(fnTools) > 0 && mode != choiceNone && forceBuiltin == ""
 	if toolsActive {
-		instr := toolInstructions(req.Tools, mode, forced)
+		instr := toolInstructions(fnTools, mode, forced)
 		if sysText != "" {
 			sysText += "\n\n" + instr
 		} else {
@@ -240,24 +252,25 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if sysText != "" {
-		prompt, history = applySystem(sysText, prompt, history)
+		messages = applySystem(sysText, messages)
 	}
 
-	inputText := sysText + prompt
-	for _, m := range history {
-		inputText += m.Content
+	opts := duck.Options{Reasoning: reasoning, ForceTool: forceBuiltin}
+	inputText := sysText
+	for _, m := range messages {
+		inputText += m.Text()
 	}
 
 	if req.Stream {
-		s.streamChat(w, r, &req, model, prompt, history, toolsActive, inputText, &event)
+		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, opts, inputText, &event)
 		return
 	}
 
-	var text string
+	var res *duck.Result
 	if toolsActive {
-		text, err = s.chatForTools(r.Context(), model, prompt, history, req.Tools)
+		res, err = s.chatForTools(r.Context(), model, messages, fnTools, opts)
 	} else {
-		text, err = s.Client.Chat(r.Context(), model, prompt, history, nil)
+		res, err = s.Client.Chat(r.Context(), model, messages, opts)
 	}
 	if err != nil {
 		status, typ, code := upstreamError(err)
@@ -267,60 +280,71 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	event.Status = http.StatusOK
-	resp := buildCompletion(model, text, req.Tools, toolsActive, inputText, &event)
+	resp := buildCompletion(model, res, fnTools, toolsActive, inputText, &event)
 	writeJSON(w, http.StatusOK, resp)
 }
 
 // chatForTools runs a tools-active chat. If the model declines to use an
 // offered tool, it retries once with a corrective nudge, a standard
 // self-correction step for emulated tool calling.
-func (s *Server) chatForTools(ctx context.Context, model, prompt string, history []duck.Message, tools []Tool) (string, error) {
-	text, err := s.Client.Chat(ctx, model, prompt, history, nil)
+func (s *Server) chatForTools(ctx context.Context, model string, messages []duck.Message, tools []Tool, opts duck.Options) (*duck.Result, error) {
+	res, err := s.Client.Chat(ctx, model, messages, opts)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if _, ok := parseToolCalls(text, tools); ok || !looksLikeRefusal(text) {
-		return text, nil
+	if _, ok := parseToolCalls(res.Text, tools); ok || !looksLikeRefusal(res.Text) {
+		return res, nil
 	}
 	nudge := "The tool is available to you in this conversation. Reply with ONLY the tool call JSON object in the required shape, with no other text."
-	history2 := make([]duck.Message, 0, len(history)+2)
-	history2 = append(history2, history...)
-	history2 = append(history2,
-		duck.Message{Role: "user", Content: prompt},
-		duck.Message{Role: "assistant", Content: text},
+	messages2 := make([]duck.Message, 0, len(messages)+2)
+	messages2 = append(messages2, messages...)
+	messages2 = append(messages2,
+		duck.Message{Role: "assistant", Content: res.Text},
+		duck.Message{Role: "user", Content: nudge},
 	)
-	text2, err := s.Client.Chat(ctx, model, nudge, history2, nil)
+	res2, err := s.Client.Chat(ctx, model, messages2, opts)
 	if err != nil {
-		return text, nil
+		return res, nil
 	}
-	return text2, nil
+	return res2, nil
 }
 
-// buildCompletion converts a raw upstream reply into a chat completion,
-// applying tool-call detection when tools are active.
-func buildCompletion(model, text string, tools []Tool, toolsActive bool, inputText string, event *Event) *ChatCompletion {
+// buildCompletion converts an upstream result into a chat completion,
+// applying tool-call detection when function tools are active, converting
+// web search citations to annotations, and appending generated images to
+// the content as markdown.
+func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive bool, inputText string, event *Event) *ChatCompletion {
 	id := newID("chatcmpl")
 	created := time.Now().Unix()
-	usage := &Usage{
-		PromptTokens:     estimateTokens(inputText),
-		CompletionTokens: estimateTokens(text),
-	}
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 
 	msg := ChatMessage{Role: "assistant"}
 	finish := "stop"
+	content := ""
 	if toolsActive {
-		if calls, ok := parseToolCalls(text, tools); ok {
+		if calls, ok := parseToolCalls(res.Text, tools); ok {
 			msg.ToolCalls = calls
 			finish = "tool_calls"
 			event.ToolCall = true
-			usage.CompletionTokens = estimateTokens(mustJSON(calls))
-		} else {
-			msg.Content = jsonString(text)
+			content = mustJSON(calls)
 		}
-	} else {
-		msg.Content = jsonString(text)
 	}
+	if finish != "tool_calls" {
+		text, anns := applyCitations(res.Text, res.Citations)
+		content = text
+		for _, img := range res.Images {
+			content += imageMarkdown(img)
+		}
+		msg.Content = jsonString(content)
+		msg.Annotations = anns
+		if len(res.Builtins) > 0 {
+			event.ToolCall = true
+		}
+	}
+	usage := &Usage{
+		PromptTokens:     estimateTokens(inputText),
+		CompletionTokens: estimateTokens(content),
+	}
+	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	return &ChatCompletion{
 		ID:      id,
 		Object:  "chat.completion",
@@ -341,89 +365,75 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
-// convertMessages folds an OpenAI message list into the client's
-// (prompt, history) form. System and developer messages are returned
-// separately for folding into the conversation head.
-func convertMessages(msgs []ChatMessage) (prompt string, history []duck.Message, sysText string, errMsg string) {
+// convertMessages converts an OpenAI message list into upstream messages.
+// System and developer texts are returned separately for folding into the
+// conversation head. User messages keep their content parts (text, images,
+// files); assistant tool calls and tool results are serialised as text,
+// the form the upstream conversation takes.
+func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Message, sysText string, errMsg string) {
 	var systems []string
-	var convo []ChatMessage
 	for _, m := range msgs {
-		if m.Role == "system" || m.Role == "developer" {
+		switch m.Role {
+		case "system", "developer":
 			text, unsupported := m.Text()
 			if unsupported {
-				return "", nil, "", "only text content is supported in system messages"
+				return nil, "", "only text content is supported in system messages"
 			}
 			if text != "" {
 				systems = append(systems, text)
 			}
-			continue
-		}
-		convo = append(convo, m)
-	}
-	if len(convo) == 0 {
-		return "", nil, "", "at least one non-system message is required"
-	}
-	for _, m := range convo {
-		text, unsupported := m.Text()
-		if unsupported {
-			return "", nil, "", "image and file content parts are not supported by the upstream service; text only"
-		}
-		_ = text
-	}
-
-	render := func(m ChatMessage) string {
-		text, _ := m.Text()
-		switch m.Role {
-		case "tool":
-			return "Tool result for call " + m.ToolCallID + ": " + text
 		case "assistant":
+			text, _ := m.Text()
 			if len(m.ToolCalls) > 0 {
 				calls := serialiseToolCalls(m.ToolCalls)
 				if text != "" {
-					return text + "\n" + calls
+					text += "\n" + calls
+				} else {
+					text = calls
 				}
-				return calls
 			}
-			return text
+			out = append(out, duck.Message{Role: "assistant", Content: text})
+		case "tool":
+			text, _ := m.Text()
+			out = append(out, duck.Message{Role: "user", Content: "Tool result for call " + m.ToolCallID + ": " + text})
 		default:
-			return text
+			blocks, errStr := resolveBlocks(ctx, &m)
+			if errStr != "" {
+				return nil, "", errStr
+			}
+			out = append(out, duck.Message{Role: "user", Blocks: blocks})
 		}
 	}
-	role := func(m ChatMessage) string {
-		if m.Role == "assistant" {
-			return "assistant"
-		}
-		return "user"
+	if len(out) == 0 {
+		return nil, "", "at least one non-system message is required"
 	}
-
-	last := convo[len(convo)-1]
-	for _, m := range convo[:len(convo)-1] {
-		history = append(history, duck.Message{Role: role(m), Content: render(m)})
-	}
-	if last.Role == "assistant" {
-		history = append(history, duck.Message{Role: "assistant", Content: render(last)})
-		prompt = "Please continue."
-	} else {
-		prompt = render(last)
-	}
-	return prompt, history, strings.Join(systems, "\n\n"), ""
+	return out, strings.Join(systems, "\n\n"), ""
 }
 
 // applySystem prepends the system text to the first user turn.
-func applySystem(sysText, prompt string, history []duck.Message) (string, []duck.Message) {
-	for i, m := range history {
-		if m.Role == "user" {
-			history[i].Content = sysText + "\n\n" + m.Content
-			return prompt, history
+func applySystem(sysText string, messages []duck.Message) []duck.Message {
+	for i, m := range messages {
+		if m.Role != "user" {
+			continue
 		}
+		if len(m.Blocks) > 0 {
+			blocks := make([]duck.Block, 0, len(m.Blocks)+1)
+			blocks = append(blocks, duck.Block{Kind: "text", Text: sysText + "\n\n"})
+			messages[i].Blocks = append(blocks, m.Blocks...)
+		} else {
+			messages[i].Content = sysText + "\n\n" + m.Content
+		}
+		return messages
 	}
-	return sysText + "\n\n" + prompt, history
+	return append([]duck.Message{{Role: "user", Content: sysText}}, messages...)
 }
 
-// streamChat serves a streaming chat completion. When tools are active the
-// reply is buffered so it can be classified before anything is emitted;
-// otherwise deltas are forwarded live.
-func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model, prompt string, history []duck.Message, toolsActive bool, inputText string, event *Event) {
+// streamChat serves a streaming chat completion. When function tools are
+// active the reply is buffered so it can be classified before anything is
+// emitted; otherwise deltas are forwarded live, with upstream citation
+// markers converted to annotations and generated images delivered as
+// markdown content deltas.
+func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, opts duck.Options, inputText string, event *Event) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		event.Status = http.StatusInternalServerError
@@ -475,7 +485,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 	}
 
 	if toolsActive {
-		text, err := s.chatForTools(r.Context(), model, prompt, history, req.Tools)
+		res, err := s.chatForTools(r.Context(), model, messages, fnTools, opts)
 		if err != nil {
 			status, typ, code := upstreamError(err)
 			event.Status = status
@@ -485,7 +495,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 		}
 		event.Status = http.StatusOK
 		startStream()
-		if calls, ok := parseToolCalls(text, req.Tools); ok {
+		if calls, ok := parseToolCalls(res.Text, fnTools); ok {
 			event.ToolCall = true
 			c := base()
 			deltas := make([]ChunkToolCall, len(calls))
@@ -497,25 +507,56 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 			finishStream("tool_calls", usage(mustJSON(calls)))
 			return
 		}
-		for _, piece := range splitRunes(text, 80) {
+		content, anns := applyCitations(res.Text, res.Citations)
+		for _, img := range res.Images {
+			content += imageMarkdown(img)
+		}
+		if len(res.Builtins) > 0 {
+			event.ToolCall = true
+		}
+		for _, piece := range splitRunes(content, 80) {
 			c := base()
 			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: piece}}}
 			send(c)
 		}
-		finishStream("stop", usage(text))
+		if len(anns) > 0 {
+			c := base()
+			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Annotations: anns}}}
+			send(c)
+		}
+		finishStream("stop", usage(content))
 		return
 	}
 
 	started := false
-	text, err := s.Client.Chat(r.Context(), model, prompt, history, func(delta string) {
+	var emitted strings.Builder
+	filter := &citationFilter{}
+	opts.OnDelta = func(delta string) {
 		if !started {
 			started = true
 			startStream()
 		}
+		out := filter.feed(delta)
+		if out == "" {
+			return
+		}
+		emitted.WriteString(out)
 		c := base()
-		c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: delta}}}
+		c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: out}}}
 		send(c)
-	})
+	}
+	opts.OnImage = func(b64 string) {
+		if !started {
+			started = true
+			startStream()
+		}
+		md := imageMarkdown(b64)
+		emitted.WriteString(md)
+		c := base()
+		c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: md}}}
+		send(c)
+	}
+	res, err := s.Client.Chat(r.Context(), model, messages, opts)
 	if err != nil && !started {
 		status, typ, code := upstreamError(err)
 		event.Status = status
@@ -526,11 +567,27 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 	if !started {
 		startStream()
 	}
+	if tail := filter.flush(); tail != "" {
+		emitted.WriteString(tail)
+		c := base()
+		c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Content: tail}}}
+		send(c)
+	}
+	if res != nil {
+		if anns := filter.annotations(res.Citations); len(anns) > 0 {
+			c := base()
+			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{Annotations: anns}}}
+			send(c)
+		}
+		if len(res.Builtins) > 0 {
+			event.ToolCall = true
+		}
+	}
 	event.Status = http.StatusOK
 	if err != nil {
 		event.Err = err.Error()
 	}
-	finishStream("stop", usage(text))
+	finishStream("stop", usage(emitted.String()))
 }
 
 func splitRunes(s string, n int) []string {

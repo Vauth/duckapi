@@ -54,11 +54,70 @@ var retryStatuses = map[int]bool{
 	500: true, 502: true, 503: true, 504: true,
 }
 
-// Message is one conversation turn. Content is plain text; the client applies
-// the wire format the service expects for each role.
+// Message is one conversation turn. Assistant turns are plain text in
+// Content. Other turns may carry structured Blocks (text, image and file
+// parts); when Blocks is set it takes precedence over Content.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string
+	Content string
+	Blocks  []Block
+}
+
+// Block is one content part of a message: a text span, an image given as a
+// data URI, or a file (PDF) given as raw base64.
+type Block struct {
+	Kind     string // "text", "image" or "file"
+	Text     string
+	MimeType string
+	DataURI  string // image parts: "data:<mime>;base64,<...>"
+	Base64   string // file parts: raw base64, no data: prefix
+	Filename string // file parts
+}
+
+// Text returns the message's plain text (its Content, or the concatenation
+// of its text blocks).
+func (m Message) Text() string {
+	if len(m.Blocks) == 0 {
+		return m.Content
+	}
+	var sb strings.Builder
+	for _, b := range m.Blocks {
+		if b.Kind == "text" {
+			sb.WriteString(b.Text)
+		}
+	}
+	return sb.String()
+}
+
+// Citation is one web search source the upstream answer drew on.
+type Citation struct {
+	ID    int
+	URL   string
+	Title string
+}
+
+// Result is the outcome of one chat call: the reply text plus anything the
+// upstream built-in tools produced alongside it.
+type Result struct {
+	Text      string
+	Images    []string // generated images, base64 JPEG
+	Citations []Citation
+	Builtins  []string // built-in tools the upstream invoked ("WebSearch", "GenerateImage")
+}
+
+// Options tunes one chat call.
+type Options struct {
+	// Reasoning is the upstream reasoning effort: "none" (Fast) or "low"
+	// (Reasoning). Empty means "none".
+	Reasoning string
+	// ForceTool forces one upstream built-in tool: "GenerateImage" or
+	// "WebSearch". Empty lets the model decide.
+	ForceTool string
+	// OnDelta, when non-nil, receives each streamed text fragment.
+	OnDelta func(string)
+	// OnImage, when non-nil, receives each generated image (base64) as it
+	// completes.
+	OnImage func(string)
 }
 
 // Error is the only error type the client returns.
@@ -324,9 +383,35 @@ func (c *Client) feSignals() string {
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
-type textBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+type wireBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Image    string `json:"image,omitempty"`
+	Content  string `json:"content,omitempty"`
+	Encoding string `json:"encoding,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
+func toWire(m Message) wireMessage {
+	if m.Role == "assistant" {
+		return wireMessage{Role: m.Role, Content: m.Text()}
+	}
+	if len(m.Blocks) == 0 {
+		return wireMessage{Role: m.Role, Content: []wireBlock{{Type: "text", Text: m.Content}}}
+	}
+	blocks := make([]wireBlock, 0, len(m.Blocks))
+	for _, b := range m.Blocks {
+		switch b.Kind {
+		case "image":
+			blocks = append(blocks, wireBlock{Type: "image", MimeType: b.MimeType, Image: b.DataURI})
+		case "file":
+			blocks = append(blocks, wireBlock{Type: "file", Content: b.Base64, Encoding: "base64", MimeType: b.MimeType, Filename: b.Filename})
+		default:
+			blocks = append(blocks, wireBlock{Type: "text", Text: b.Text})
+		}
+	}
+	return wireMessage{Role: m.Role, Content: blocks}
 }
 
 type wireMessage struct {
@@ -341,52 +426,64 @@ type durableStream struct {
 }
 
 type chatBody struct {
-	Model                      string        `json:"model"`
-	Messages                   []wireMessage `json:"messages"`
-	CanUseTools                bool          `json:"canUseTools"`
-	ReasoningEffort            string        `json:"reasoningEffort"`
-	CanUseApproxLocation       any           `json:"canUseApproxLocation"`
-	CanDelegateImageGeneration any           `json:"canDelegateImageGeneration"`
-	ReplySuggestionsVersion    int           `json:"replySuggestionsVersion"`
-	CanShowGreeting            bool          `json:"canShowGreeting"`
-	DurableStream              durableStream `json:"durableStream"`
+	Model                      string         `json:"model"`
+	Messages                   []wireMessage  `json:"messages"`
+	Metadata                   map[string]any `json:"metadata,omitempty"`
+	CanUseTools                bool           `json:"canUseTools"`
+	ReasoningEffort            string         `json:"reasoningEffort"`
+	CanUseApproxLocation       any            `json:"canUseApproxLocation"`
+	CanDelegateImageGeneration any            `json:"canDelegateImageGeneration"`
+	ReplySuggestionsVersion    int            `json:"replySuggestionsVersion"`
+	CanShowGreeting            bool           `json:"canShowGreeting"`
+	DurableStream              durableStream  `json:"durableStream"`
 }
 
-// Chat sends prompt with the given history and returns the full reply.
-// onDelta, when non-nil, is called with each streamed text fragment as it
-// arrives. A single automatic retry with a fresh challenge covers transient
-// rejections and server errors, as long as no output was streamed yet.
-func (c *Client) Chat(ctx context.Context, model, prompt string, history []Message, onDelta func(string)) (string, error) {
+// Chat sends the conversation and returns the reply with anything the
+// upstream built-in tools produced. A single automatic retry with a fresh
+// challenge covers transient rejections and server errors, as long as no
+// output was streamed yet.
+func (c *Client) Chat(ctx context.Context, model string, messages []Message, opts Options) (*Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if model == "" {
 		model = c.model
 	}
+	reasoning := opts.Reasoning
+	if reasoning == "" {
+		reasoning = "none"
+	}
 	c.hasJourney = false
 	c.warmup(ctx)
 	if err := c.refresh(ctx); err != nil {
-		return "", err
+		return nil, err
 	}
 
-	messages := make([]wireMessage, 0, len(history)+1)
-	for _, m := range history {
-		if m.Role == "assistant" {
-			messages = append(messages, wireMessage{Role: m.Role, Content: m.Content})
-		} else {
-			messages = append(messages, wireMessage{Role: m.Role, Content: []textBlock{{Type: "text", Text: m.Content}}})
-		}
+	wire := make([]wireMessage, 0, len(messages))
+	for _, m := range messages {
+		wire = append(wire, toWire(m))
 	}
-	messages = append(messages, wireMessage{Role: "user", Content: []textBlock{{Type: "text", Text: prompt}}})
-
 	body := chatBody{
 		Model:                   model,
-		Messages:                messages,
+		Messages:                wire,
 		CanUseTools:             true,
-		ReasoningEffort:         "none",
+		ReasoningEffort:         reasoning,
 		ReplySuggestionsVersion: 1,
 	}
+	if opts.ForceTool != "" {
+		body.Metadata = map[string]any{"toolChoice": map[string]any{opts.ForceTool: true}}
+	}
 	conversationID := uuid4()
+
+	streamed := false
+	onDelta := opts.OnDelta
+	if onDelta != nil {
+		inner := onDelta
+		onDelta = func(s string) {
+			streamed = true
+			inner(s)
+		}
+	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		body.DurableStream = durableStream{
@@ -396,7 +493,7 @@ func (c *Client) Chat(ctx context.Context, model, prompt string, history []Messa
 		}
 		raw, err := jsonCompact(body)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		h := c.baseHeaders()
 		h.Set("Accept", "text/event-stream")
@@ -418,43 +515,43 @@ func (c *Client) Chat(ctx context.Context, model, prompt string, history []Messa
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ChatURL, strings.NewReader(string(raw)))
 		if err != nil {
-			return "", errf("request build: %v", err)
+			return nil, errf("request build: %v", err)
 		}
 		req.Header = h
 		resp, err := c.http.Do(req)
 		if err != nil {
-			if attempt == 0 {
+			if attempt == 0 && !streamed {
 				if rerr := c.retryRefresh(ctx); rerr != nil {
-					return "", rerr
+					return nil, rerr
 				}
 				continue
 			}
-			return "", errf("request failed: %v", err)
+			return nil, errf("request failed: %v", err)
 		}
-		if retryStatuses[resp.StatusCode] && attempt == 0 {
+		if retryStatuses[resp.StatusCode] && attempt == 0 && !streamed {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			if rerr := c.retryRefresh(ctx); rerr != nil {
-				return "", rerr
+				return nil, rerr
 			}
 			continue
 		}
 		if resp.StatusCode != 200 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
-			return "", errf("chat endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			return nil, errf("chat endpoint returned %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 		}
 		if v := resp.Header.Get("x-vqd-4"); v != "" {
 			c.vqd4 = v
 		}
-		text, perr := parseSSE(resp.Body, onDelta)
+		res, perr := parseSSE(resp.Body, onDelta, opts.OnImage)
 		resp.Body.Close()
 		if perr != nil {
-			return text, perr
+			return res, perr
 		}
-		return text, nil
+		return res, nil
 	}
-	return "", errf("chat failed after retry")
+	return nil, errf("chat failed after retry")
 }
 
 func (c *Client) retryRefresh(ctx context.Context) error {
@@ -465,24 +562,45 @@ func (c *Client) retryRefresh(ctx context.Context) error {
 	return c.refresh(ctx)
 }
 
-// parseSSE reads the chat event stream, forwarding text deltas to onDelta
-// and returning the concatenated reply.
-func parseSSE(r io.Reader, onDelta func(string)) (string, error) {
+// parseSSE reads the chat event stream. Text fragments go to onDelta and
+// accumulate into Result.Text; built-in tool activity is collected into the
+// Result (generated images, search citations, invoked tool names).
+func parseSSE(r io.Reader, onDelta func(string), onImage func(string)) (*Result, error) {
+	res := &Result{}
 	var out strings.Builder
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		data := strings.TrimSpace(line[len("data:"):])
-		if data == "" || data == "[DONE]" {
+		if data == "" || data == "[DONE]" || strings.HasPrefix(data, "[") {
 			continue
 		}
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(data), &obj); err != nil {
 			continue
+		}
+		switch {
+		case obj["role"] == "tool-invocation" && obj["state"] == "call":
+			if name, _ := obj["toolName"].(string); name != "" {
+				res.Builtins = append(res.Builtins, name)
+			}
+		case obj["role"] == "tool-invocation" && obj["state"] == "result":
+			if d, ok := obj["data"].(map[string]any); ok {
+				res.Citations = append(res.Citations, parseCitations(d)...)
+			}
+		case obj["role"] == "ui-component" && obj["name"] == "generate-image":
+			if d, ok := obj["data"].(map[string]any); ok {
+				if b64, _ := d["b64Image"].(string); b64 != "" {
+					res.Images = append(res.Images, b64)
+					if onImage != nil {
+						onImage(b64)
+					}
+				}
+			}
 		}
 		msg, _ := obj["message"].(string)
 		if msg == "" {
@@ -508,10 +626,39 @@ func parseSSE(r io.Reader, onDelta func(string)) (string, error) {
 			}
 		}
 	}
+	res.Text = out.String()
 	if err := scanner.Err(); err != nil {
-		return out.String(), errf("stream read: %v", err)
+		return res, errf("stream read: %v", err)
 	}
-	return out.String(), nil
+	return res, nil
+}
+
+// parseCitations extracts the citation list from a web search result event.
+func parseCitations(data map[string]any) []Citation {
+	raw, ok := data["citations"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]Citation, 0, len(raw))
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		c := Citation{URL: strOf(m["url"]), Title: strOf(m["title"])}
+		if f, ok := m["id"].(float64); ok {
+			c.ID = int(f)
+		}
+		if c.URL != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func strOf(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 // Models returns the live model ids offered by the service.

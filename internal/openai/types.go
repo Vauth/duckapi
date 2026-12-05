@@ -30,6 +30,7 @@ type ChatRequest struct {
 	Seed                *int            `json:"seed,omitempty"`
 	Tools               []Tool          `json:"tools,omitempty"`
 	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
+	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
 	ResponseFormat      json.RawMessage `json:"response_format,omitempty"`
 	User                string          `json:"user,omitempty"`
 }
@@ -41,11 +42,26 @@ type StreamOptions struct {
 
 // ChatMessage is one message in a chat request or response.
 type ChatMessage struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content,omitempty"`
-	Name       string          `json:"name,omitempty"`
-	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Role        string          `json:"role"`
+	Content     json.RawMessage `json:"content,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	ToolCalls   []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID  string          `json:"tool_call_id,omitempty"`
+	Annotations []Annotation    `json:"annotations,omitempty"`
+}
+
+// Annotation is a citation attached to an assistant message.
+type Annotation struct {
+	Type        string      `json:"type"`
+	URLCitation URLCitation `json:"url_citation"`
+}
+
+// URLCitation is the payload of a url_citation annotation.
+type URLCitation struct {
+	URL      string `json:"url"`
+	Title    string `json:"title"`
+	StartIdx int    `json:"start_index"`
+	EndIdx   int    `json:"end_index"`
 }
 
 // Text returns the message's plain text content. Content may be a JSON
@@ -152,9 +168,10 @@ type ChunkChoice struct {
 
 // ChunkDelta is the incremental content of a streaming chunk.
 type ChunkDelta struct {
-	Role      string          `json:"role,omitempty"`
-	Content   string          `json:"content,omitempty"`
-	ToolCalls []ChunkToolCall `json:"tool_calls,omitempty"`
+	Role        string          `json:"role,omitempty"`
+	Content     string          `json:"content,omitempty"`
+	ToolCalls   []ChunkToolCall `json:"tool_calls,omitempty"`
+	Annotations []Annotation    `json:"annotations,omitempty"`
 }
 
 // ChunkToolCall is a tool call inside a streaming delta.

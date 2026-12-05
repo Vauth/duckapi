@@ -14,9 +14,12 @@ Point any OpenAI client at duckapi and chat with the models Duck.ai offers — G
 
 - **OpenAI-compatible API** — `POST /v1/chat/completions` and `GET /v1/models`, shaped after the OpenAI API reference, so existing OpenAI code and tools work unchanged
 - **Streaming** — live token streaming, including usage chunks with `stream_options.include_usage`
-- **Tool calling** — `tools` and `tool_choice` (auto, none, required, forced), with full tool-result round trips
+- **Images and files in chat** — `image_url` content parts (http(s) URL or data URI; PNG, JPEG, WebP, GIF) and `file` parts (PDF), forwarded to the model as attachments
+- **Built-in tools** — Duck.ai's own web search and image generation, declared with the OpenAI built-in tool types (`{"type": "web_search"}`, `{"type": "image_generation"}`) and forced with `tool_choice`; search results come back as `url_citation` annotations, generated images as inline markdown images in the reply
+- **Reasoning effort** — the standard `reasoning_effort` field switches between the service's Fast and Reasoning modes
+- **Tool calling** — function `tools` and `tool_choice` (auto, none, required, forced), with full tool-result round trips
 - **Live model list** — models are read from Duck.ai at runtime, never hardcoded
-- **Terminal dashboard** — live request log, success / failure / tool-call counters and average latency; plain log output when not in a terminal
+- **Terminal dashboard** — live request log, success / failure / tool-call counters and average latency, sized to the terminal: full stat boxes on a desktop, a compact layout on a phone (Termux); plain log output when not in a terminal
 - **Runs anywhere** — a single static binary for Linux, Windows and macOS, amd64 and arm64 (Termux included); the anti-bot challenge is solved by an embedded JavaScript engine, the transport uses a Chrome TLS fingerprint
 - **Resilient** — automatic retry with a fresh challenge on transient upstream failures, OpenAI-shaped errors, optional Bearer API-key auth
 
@@ -62,10 +65,11 @@ In the dashboard: `q` quits, `c` clears the log.
 
 ## Notes
 
-- **Tool calling is emulated at the gateway.** The upstream endpoint doesn't accept tool definitions, so duckapi describes the tools to the model with an exact JSON reply contract and converts a conforming reply into OpenAI `tool_calls`, with one corrective retry if the model first declines. Strong instruction-following models work best.
+- **Function tool calling is emulated at the gateway.** The upstream endpoint doesn't accept tool definitions, so duckapi describes the tools to the model with an exact JSON reply contract and converts a conforming reply into OpenAI `tool_calls`, with one corrective retry if the model first declines. Strong instruction-following models work best. The built-in tools above are the service's own and are not emulated.
+- **Reasoning effort has two gears upstream** — Fast and Reasoning. `reasoning_effort` maps `none` to Fast and `minimal` / `low` / `medium` / `high` to Reasoning.
 - **Token usage is estimated** from the text — the upstream service doesn't report token counts.
 - Sampling parameters (`temperature`, `top_p`, …) are accepted per the OpenAI schema; the upstream service doesn't expose them, so they don't change generation.
-- Image and file content parts are rejected with a clear `400` — upstream is text-only through this protocol.
+- Attachments are inlined into the request (the service takes them embedded, never linked), so an `image_url` pointing to a remote file is downloaded by the gateway first. Attachments are capped at 10 MB.
 
 ## Build from source
 

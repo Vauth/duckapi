@@ -54,6 +54,7 @@ type model struct {
 	tools     int
 	latency   time.Duration
 	width     int
+	height    int
 }
 
 func (m model) Init() tea.Cmd {
@@ -71,6 +72,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
+		m.height = msg.Height
 	case EventMsg:
 		e := msg.Event
 		m.total++
@@ -104,74 +106,111 @@ func statusStyle(status int) lipgloss.Style {
 	}
 }
 
+// View renders the dashboard sized to the terminal: the stat boxes are
+// used on wide terminals and collapse to a one-line summary on narrow
+// ones (a phone in Termux), and the log area grows or shrinks with the
+// terminal height. Content is capped at 120 columns so a large desktop
+// terminal does not stretch it thin.
 func (m model) View() string {
-	var b strings.Builder
-	uptime := time.Since(m.started).Round(time.Second)
-	b.WriteString(styleTitle.Render("◆ DUCKAPI") + styleMuted.Render(
-		fmt.Sprintf("  v%s · uptime %s", m.version, uptime)))
-	b.WriteString("\n")
-	b.WriteString(styleMuted.Render(fmt.Sprintf(
-		"OpenAI-compatible gateway for Duck.ai · listening on http://%s/v1 · default model %s",
-		m.addr, m.modelName)))
-	b.WriteString("\n\n")
+	w := m.width
+	if w <= 0 {
+		w = 100
+	}
+	effW := w
+	if effW > 120 {
+		effW = 120
+	}
+	h := m.height
+	if h <= 0 {
+		h = 24
+	}
+	compact := effW < 92
+	tiny := h < 12
+
+	var sections []string
+	sections = append(sections, styleTitle.Render("◆ DUCKAPI")+styleMuted.Render(
+		fmt.Sprintf("  v%s · uptime %s", m.version, time.Since(m.started).Round(time.Second))))
+	subtitle := fmt.Sprintf("OpenAI-compatible gateway for Duck.ai · listening on http://%s/v1 · default model %s",
+		m.addr, m.modelName)
+	if !tiny {
+		sections = append(sections, styleMuted.Render(subtitle))
+	}
 
 	avg := time.Duration(0)
 	if m.total > 0 {
 		avg = m.latency / time.Duration(m.total)
 	}
-	stat := func(label, value string) string {
-		return styleBox.Render(styleMuted.Render(label) + "\n" +
-			lipgloss.NewStyle().Bold(true).Foreground(colText).Render(value))
+	if compact {
+		sections = append(sections, styleMuted.Render(fmt.Sprintf(
+			"%d requests · %d ok · %d failed · %d tool calls · avg %s",
+			m.total, m.ok, m.failed, m.tools, avg.Round(time.Millisecond))))
+	} else {
+		stat := func(label, value string) string {
+			return styleBox.Render(styleMuted.Render(label) + "\n" +
+				lipgloss.NewStyle().Bold(true).Foreground(colText).Render(value))
+		}
+		sections = append(sections, lipgloss.JoinHorizontal(lipgloss.Top,
+			stat("REQUESTS", fmt.Sprint(m.total)), " ",
+			stat("SUCCEEDED", fmt.Sprint(m.ok)), " ",
+			stat("FAILED", fmt.Sprint(m.failed)), " ",
+			stat("TOOL CALLS", fmt.Sprint(m.tools)), " ",
+			stat("AVG LATENCY", avg.Round(time.Millisecond).String()),
+		))
 	}
-	stats := lipgloss.JoinHorizontal(lipgloss.Top,
-		stat("REQUESTS", fmt.Sprint(m.total)),
-		" ",
-		stat("SUCCEEDED", fmt.Sprint(m.ok)),
-		" ",
-		stat("FAILED", fmt.Sprint(m.failed)),
-		" ",
-		stat("TOOL CALLS", fmt.Sprint(m.tools)),
-		" ",
-		stat("AVG LATENCY", avg.Round(time.Millisecond).String()),
-	)
-	b.WriteString(stats)
-	b.WriteString("\n")
+
+	// Total height: the sections so far, the log box (logLines + 2 border
+	// lines) and the footer.
+	logLines := h - (len(sections) + 2 + 1)
+	if logLines > 14 {
+		logLines = 14
+	}
+	if logLines < 3 {
+		logLines = 3
+	}
+	events := m.events
+	if len(events) > logLines {
+		events = events[len(events)-logLines:]
+	}
 
 	var lines []string
-	if len(m.events) == 0 {
+	if len(events) == 0 {
 		lines = append(lines, styleMuted.Render("waiting for requests…"))
 	}
-	for _, e := range m.events {
-		marks := ""
-		if e.Stream {
-			marks += " stream"
-		}
-		if e.ToolCall {
-			marks += " tools"
-		}
-		line := fmt.Sprintf("%s  %-4s %-24s %-18s %s  %s%s",
-			e.Time.Format("15:04:05"),
-			e.Method,
-			e.Path,
-			e.Model,
-			statusStyle(e.Status).Render(fmt.Sprintf("%d", e.Status)),
-			e.Latency.Round(time.Millisecond),
-			styleMuted.Render(marks),
-		)
+	for _, e := range events {
+		lines = append(lines, formatEvent(e, compact))
+	}
+	sections = append(sections, styleLog.Render(strings.Join(lines, "\n")))
+	sections = append(sections, styleMuted.Render("q quit · c clear log"))
+
+	out := lipgloss.JoinVertical(lipgloss.Left, sections...)
+	return lipgloss.NewStyle().MaxWidth(effW).Render(out)
+}
+
+func formatEvent(e openai.Event, compact bool) string {
+	status := statusStyle(e.Status).Render(fmt.Sprintf("%d", e.Status))
+	lat := e.Latency.Round(time.Millisecond).String()
+	if compact {
+		line := fmt.Sprintf("%s %-4s %s %s %s",
+			e.Time.Format("15:04:05"), e.Method, status, lat, e.Model)
 		if e.Err != "" {
-			line += styleMuted.Render("  " + truncate(e.Err, 60))
+			line += styleMuted.Render("  " + truncate(e.Err, 40))
 		}
-		lines = append(lines, line)
+		return line
 	}
-	b.WriteString(styleLog.Render(strings.Join(lines, "\n")))
-	b.WriteString("\n")
-	b.WriteString(styleMuted.Render("q quit · c clear log"))
-	b.WriteString("\n")
-	out := b.String()
-	if m.width > 0 {
-		out = lipgloss.NewStyle().MaxWidth(m.width).Render(out)
+	marks := ""
+	if e.Stream {
+		marks += " stream"
 	}
-	return out
+	if e.ToolCall {
+		marks += " tools"
+	}
+	line := fmt.Sprintf("%s  %-4s %-24s %-18s %s  %s%s",
+		e.Time.Format("15:04:05"), e.Method, e.Path, e.Model, status, lat,
+		styleMuted.Render(marks))
+	if e.Err != "" {
+		line += styleMuted.Render("  " + truncate(e.Err, 60))
+	}
+	return line
 }
 
 func truncate(s string, n int) string {
