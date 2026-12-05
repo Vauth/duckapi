@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"duckapi/internal/openai"
 )
@@ -136,14 +137,16 @@ func (m model) View() string {
 	}
 	compact := effW < 92
 	tiny := h < 12
+	wrap := lipgloss.NewStyle().Foreground(colMuted).Width(effW)
 
 	var sections []string
-	sections = append(sections, styleTitle.Render("◆ DUCKAPI")+styleMuted.Render(
-		fmt.Sprintf("  v%s · uptime %s", m.version, time.Since(m.started).Round(time.Second))))
+	title := styleTitle.Render("◆ DUCKAPI") + styleMuted.Render(
+		fmt.Sprintf("  v%s · uptime %s", m.version, time.Since(m.started).Round(time.Second)))
+	sections = append(sections, ansi.Truncate(title, effW, "…"))
 	subtitle := fmt.Sprintf("OpenAI-compatible gateway for Duck.ai · listening on http://%s/v1 · default model %s",
 		m.addr, m.modelName)
 	if !tiny {
-		sections = append(sections, styleMuted.Render(subtitle))
+		sections = append(sections, wrap.Render(subtitle))
 	}
 
 	avg := time.Duration(0)
@@ -151,7 +154,7 @@ func (m model) View() string {
 		avg = m.latency / time.Duration(m.total)
 	}
 	if compact {
-		sections = append(sections, styleMuted.Render(fmt.Sprintf(
+		sections = append(sections, wrap.Render(fmt.Sprintf(
 			"%d requests · %d ok · %d failed · %d tool calls · avg %s",
 			m.total, m.ok, m.failed, m.tools, avg.Round(time.Millisecond))))
 	} else {
@@ -168,14 +171,18 @@ func (m model) View() string {
 		))
 	}
 
-	// Total height: the sections so far, the log box (logLines + 2 border
-	// lines) and the footer.
-	logLines := h - (len(sections) + 2 + 1)
+	// Total height: the header sections at their real line counts, the
+	// log box (logLines + 2 border lines) and the footer.
+	headerLines := 0
+	for _, s := range sections {
+		headerLines += strings.Count(s, "\n") + 1
+	}
+	logLines := h - (headerLines + 2 + 1)
 	if logLines > 14 {
 		logLines = 14
 	}
-	if logLines < 3 {
-		logLines = 3
+	if logLines < 1 {
+		logLines = 1
 	}
 	events := m.events
 	if len(events) > logLines {
@@ -187,44 +194,48 @@ func (m model) View() string {
 		lines = append(lines, styleMuted.Render("waiting for requests…"))
 	}
 	for _, e := range events {
-		lines = append(lines, formatEvent(e, compact))
+		lines = append(lines, formatEvent(e, compact, effW-4))
 	}
 	sections = append(sections, styleLog.Render(strings.Join(lines, "\n")))
 	footer := "q quit · c clear log · r reset session"
 	if m.notice != "" {
 		footer += " — " + m.notice
 	}
-	sections = append(sections, styleMuted.Render(footer))
+	sections = append(sections, ansi.Truncate(styleMuted.Render(footer), effW, "…"))
 
 	out := lipgloss.JoinVertical(lipgloss.Left, sections...)
 	return lipgloss.NewStyle().MaxWidth(effW).Render(out)
 }
 
-func formatEvent(e openai.Event, compact bool) string {
+func formatEvent(e openai.Event, compact bool, budget int) string {
 	status := statusStyle(e.Status).Render(fmt.Sprintf("%d", e.Status))
 	lat := e.Latency.Round(time.Millisecond).String()
+	var line string
 	if compact {
-		line := fmt.Sprintf("%s %-4s %s %s %s",
+		line = fmt.Sprintf("%s %-4s %s %s %s",
 			e.Time.Format("15:04:05"), e.Method, status, lat, e.Model)
 		if e.Err != "" {
 			line += styleMuted.Render("  " + truncate(e.Err, 40))
 		}
-		return line
+	} else {
+		marks := ""
+		if e.Stream {
+			marks += " stream"
+		}
+		if e.ToolCall {
+			marks += " tools"
+		}
+		line = fmt.Sprintf("%s  %-4s %-24s %-18s %s  %s%s",
+			e.Time.Format("15:04:05"), e.Method, e.Path, e.Model, status, lat,
+			styleMuted.Render(marks))
+		if e.Err != "" {
+			line += styleMuted.Render("  " + truncate(e.Err, 60))
+		}
 	}
-	marks := ""
-	if e.Stream {
-		marks += " stream"
+	if budget < 10 {
+		budget = 10
 	}
-	if e.ToolCall {
-		marks += " tools"
-	}
-	line := fmt.Sprintf("%s  %-4s %-24s %-18s %s  %s%s",
-		e.Time.Format("15:04:05"), e.Method, e.Path, e.Model, status, lat,
-		styleMuted.Render(marks))
-	if e.Err != "" {
-		line += styleMuted.Render("  " + truncate(e.Err, 60))
-	}
-	return line
+	return ansi.Truncate(line, budget, "…")
 }
 
 func truncate(s string, n int) string {
