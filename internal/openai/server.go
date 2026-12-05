@@ -401,11 +401,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		choice := one.Choices[0]
 		choice.Index = i
 		choices = append(choices, choice)
-		total.PromptTokens += one.Usage.PromptTokens
+		// The prompt is shared by every choice: count it once, and sum
+		// only the completion tokens.
+		total.PromptTokens = one.Usage.PromptTokens
 		total.CompletionTokens += one.Usage.CompletionTokens
-		total.TotalTokens += one.Usage.TotalTokens
 	}
 	event.Status = http.StatusOK
+	total.TotalTokens = total.PromptTokens + total.CompletionTokens
 	writeJSON(w, http.StatusOK, &ChatCompletion{
 		ID:      newID("chatcmpl"),
 		Object:  "chat.completion",
@@ -453,6 +455,7 @@ func (s *Server) chatForJSON(ctx context.Context, model string, messages []duck.
 	if cand, ok := jsonReplyOf(res, rf); ok {
 		res.Text = cand
 		res.Citations = nil
+		res.Images = nil
 		return res, nil
 	}
 	nudge := "Your previous reply was not valid JSON. Reply with ONLY the JSON value and no other text."
@@ -469,6 +472,7 @@ func (s *Server) chatForJSON(ctx context.Context, model string, messages []duck.
 	if cand, ok := jsonReplyOf(res2, rf); ok {
 		res2.Text = cand
 		res2.Citations = nil
+		res2.Images = nil
 		return res2, nil
 	}
 	return nil, errors.New("the model did not return valid JSON after a retry")
