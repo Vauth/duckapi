@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"os"
 
+	// Embedded root CAs for systems with no usable cert store (Android).
+	_ "golang.org/x/crypto/x509roots/fallback"
+
 	"duckapi/internal/config"
 	"duckapi/internal/duck"
 	"duckapi/internal/openai"

@@ -9,6 +9,7 @@ require (
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.10.1
 	github.com/dop251/goja v0.0.0-20261203221755-2444fb574d84
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261204221139-988db5b9fb6e
 )
 
 require (
