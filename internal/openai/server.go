@@ -56,6 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", s.auth(s.handleModels))
 	mux.HandleFunc("GET /v1/models/{id}", s.auth(s.handleModel))
 	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.handleChat))
+	mux.HandleFunc("POST /admin/reset-session", s.auth(s.handleResetSession))
 	return cors(mux)
 }
 
@@ -113,12 +114,32 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 			"GET /v1/models",
 			"GET /v1/models/{id}",
 			"GET /healthz",
+			"POST /admin/reset-session",
 		},
 	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleResetSession fully rebuilds the upstream session on the operator's
+// request (dashboard key or this endpoint). It is never called
+// automatically, in particular not in response to an upstream error.
+func (s *Server) handleResetSession(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	gen, err := s.Client.Reset()
+	status := http.StatusOK
+	if err != nil {
+		status = http.StatusInternalServerError
+	}
+	s.emit(Event{Time: start, Method: "POST", Path: "/admin/reset-session",
+		Status: status, Latency: time.Since(start)})
+	if err != nil {
+		writeError(w, status, "session reset failed: "+err.Error(), "server_error", "", "")
+		return
+	}
+	writeJSON(w, status, map[string]any{"reset": true, "session": gen})
 }
 
 // models returns the live model id list, cached for a minute.

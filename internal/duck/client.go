@@ -134,6 +134,7 @@ func errf(format string, args ...any) *Error {
 type Client struct {
 	mu         sync.Mutex
 	model      string
+	proxy      string
 	userAgent  string
 	http       tls_client.HttpClient
 	solver     *solver
@@ -147,6 +148,7 @@ type Client struct {
 	sandbox    string
 	solveMs    int
 	hasJourney bool
+	generation int
 }
 
 // New creates a client. proxy, when set, applies uniformly to every request
@@ -160,6 +162,29 @@ func New(model, proxy string) (*Client, error) {
 	if proxy == "" {
 		proxy = envProxy()
 	}
+	hc, err := newTransport(proxy)
+	if err != nil {
+		return nil, err
+	}
+	sv, err := newSolver()
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		model:     model,
+		proxy:     proxy,
+		userAgent: UserAgent,
+		http:      hc,
+		solver:    sv,
+		bundle:    defaultBundle,
+		publicKey: freshPublicKey(),
+		solveMs:   30,
+	}, nil
+}
+
+// newTransport builds the transport for one session: a Chrome-profile TLS
+// client with its own empty cookie jar.
+func newTransport(proxy string) (tls_client.HttpClient, error) {
 	options := []tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(300),
 		tls_client.WithClientProfile(profiles.Chrome_131),
@@ -172,19 +197,33 @@ func New(model, proxy string) (*Client, error) {
 	if err != nil {
 		return nil, errf("http client: %v", err)
 	}
-	sv, err := newSolver()
+	return hc, nil
+}
+
+// Reset fully rebuilds the session in place: fresh transport and cookie
+// jar, fresh keypair, and all session state cleared, so the next call
+// behaves exactly like a freshly started client. Manual only — nothing
+// in the client calls it in response to an upstream error.
+func (c *Client) Reset() (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hc, err := newTransport(c.proxy)
 	if err != nil {
-		return nil, err
+		return c.generation, err
 	}
-	return &Client{
-		model:     model,
-		userAgent: UserAgent,
-		http:      hc,
-		solver:    sv,
-		bundle:    defaultBundle,
-		publicKey: freshPublicKey(),
-		solveMs:   30,
-	}, nil
+	c.http = hc
+	c.hash1 = ""
+	c.vqd4 = ""
+	c.feVersion = ""
+	c.bundle = defaultBundle
+	c.csp = ""
+	c.sandbox = ""
+	c.publicKey = freshPublicKey()
+	c.journeyMs = 0
+	c.hasJourney = false
+	c.solveMs = 30
+	c.generation++
+	return c.generation, nil
 }
 
 // Model returns the client's default model id.

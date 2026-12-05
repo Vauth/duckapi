@@ -22,6 +22,7 @@ Point any OpenAI client at duckapi and chat with the models Duck.ai offers — G
 - **Terminal dashboard** — live request log, success / failure / tool-call counters and average latency, sized to the terminal: full stat boxes on a desktop, a compact layout on a phone (Termux); plain log output when not in a terminal
 - **Runs anywhere** — a single static binary for Linux, Windows and macOS, amd64 and arm64 (Termux included); the anti-bot challenge is solved by an embedded JavaScript engine, the transport uses a Chrome TLS fingerprint
 - **Resilient** — automatic retry with a fresh challenge on transient upstream failures, OpenAI-shaped errors, optional Bearer API-key auth
+- **Manual session reset** — press `r` in the dashboard or `POST /admin/reset-session` to fully rebuild the session in place (fresh transport and cookie jar, fresh keypair, all session state cleared); it only ever happens when the operator asks for it, never automatically
 
 ## How to use
 

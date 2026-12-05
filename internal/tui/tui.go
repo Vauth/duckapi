@@ -55,6 +55,8 @@ type model struct {
 	latency   time.Duration
 	width     int
 	height    int
+	onReset   func() (int, error)
+	notice    string
 }
 
 func (m model) Init() tea.Cmd {
@@ -69,6 +71,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "c":
 			m.events = nil
+		case "r":
+			if m.onReset != nil {
+				if _, err := m.onReset(); err != nil {
+					m.notice = "session reset failed"
+				} else {
+					m.notice = "session reset at " + time.Now().Format("15:04:05")
+				}
+			}
 		}
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -180,7 +190,11 @@ func (m model) View() string {
 		lines = append(lines, formatEvent(e, compact))
 	}
 	sections = append(sections, styleLog.Render(strings.Join(lines, "\n")))
-	sections = append(sections, styleMuted.Render("q quit · c clear log"))
+	footer := "q quit · c clear log · r reset session"
+	if m.notice != "" {
+		footer += " — " + m.notice
+	}
+	sections = append(sections, styleMuted.Render(footer))
 
 	out := lipgloss.JoinVertical(lipgloss.Left, sections...)
 	return lipgloss.NewStyle().MaxWidth(effW).Render(out)
@@ -230,7 +244,7 @@ func IsTerminal() bool {
 // Run starts the HTTP server with the terminal dashboard and blocks until
 // the user quits.
 func Run(addr, modelName, version string, srv *openai.Server, httpSrv *http.Server) error {
-	m := model{addr: addr, modelName: modelName, version: version, started: time.Now(), width: 100}
+	m := model{addr: addr, modelName: modelName, version: version, started: time.Now(), width: 100, onReset: srv.Client.Reset}
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	srv.OnEvent = func(e openai.Event) { p.Send(EventMsg{Event: e}) }
 	errCh := make(chan error, 1)
