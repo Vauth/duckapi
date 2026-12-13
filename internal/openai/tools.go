@@ -55,7 +55,7 @@ func resolveToolChoice(req *ChatRequest) (toolChoiceMode, string) {
 // the reply contract for a tool call.
 func toolInstructions(tools []Tool, mode toolChoiceMode, forced string) string {
 	var sb strings.Builder
-	sb.WriteString("You have access to the following tools. Call them when they help answer the user.\n\nTools:\n")
+	sb.WriteString("Function-calling protocol. The client application, not you, executes functions. Your job is only to output which function the client should run next, as JSON.\n\nFunctions:\n")
 	for _, t := range tools {
 		sb.WriteString("- ")
 		sb.WriteString(t.Function.Name)
@@ -70,7 +70,7 @@ func toolInstructions(tools []Tool, mode toolChoiceMode, forced string) string {
 		sb.WriteString("\n")
 	}
 	sb.WriteString(`
-The tools above are available to you in this conversation — calling a tool is how you perform that action. When a tool covers the user's request, call it instead of answering from your own knowledge.
+When a function covers the user's request, output its call instead of answering from your own knowledge. This is a text-output protocol: you are not being asked to perform the action yourself, only to name the function and arguments for the client. Never say a listed function is unavailable. Never use built-in image generation or web search instead: creating, writing, reading, listing, searching or running anything must go through a listed function when one covers it.
 
 To call one or more tools, reply with ONLY a JSON object in exactly this shape and nothing else (no prose, no code fences):
 {"tool_calls": [{"name": "<tool name>", "arguments": {<arguments object>}}]}
@@ -81,7 +81,7 @@ If no tool is needed, answer the user normally in plain text.`)
 	case choiceRequired:
 		sb.WriteString("\nYou MUST call at least one tool in your reply.")
 	case choiceForced:
-		sb.WriteString(fmt.Sprintf("\nYou MUST call the tool named %q in your reply.", forced))
+		sb.WriteString(fmt.Sprintf("\nYou MUST call the tool named %q in your reply, in exactly this shape with arguments filled in: {\"tool_calls\": [{\"name\": %q, \"arguments\": {}}]}", forced, forced))
 	}
 	return sb.String()
 }
@@ -228,7 +228,7 @@ func compactJSON(s string) string {
 // looksLikeRefusal reports whether a reply reads as the model declining to
 // use a tool it was offered ("I can't access...", "I don't have access...").
 func looksLikeRefusal(text string) bool {
-	if len(text) > 400 {
+	if len(text) > 600 {
 		return false
 	}
 	t := strings.ToLower(text)
@@ -237,6 +237,10 @@ func looksLikeRefusal(text string) bool {
 		"cant access", "cannot access", "cant look up", "cannot look up",
 		"dont have access", "do not have access", "no access to",
 		"unable to access", "cant use", "cannot use the",
+		"dont have a", "do not have a", "no file", "not available in this chat",
+		"tool is available", "tools are available", "cant read", "cannot read",
+		"cant create", "cannot create", "cant write", "cannot write",
+		"unable to", "i cant", "i cannot",
 	} {
 		if strings.Contains(t, marker) {
 			return true
@@ -253,4 +257,9 @@ func serialiseToolCalls(calls []ToolCall) string {
 		parts = append(parts, fmt.Sprintf("[Called tool %s with arguments %s]", c.Function.Name, c.Function.Arguments))
 	}
 	return strings.Join(parts, "\n")
+}
+
+// builtinHijack reports undeclared built-in tool activity in a result.
+func builtinHijack(images, citations, builtins int) bool {
+	return images > 0 || citations > 0 || builtins > 0
 }

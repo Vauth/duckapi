@@ -114,6 +114,8 @@ type Options struct {
 	// ForceTool forces one upstream built-in tool: "GenerateImage" or
 	// "WebSearch". Empty lets the model decide.
 	ForceTool string
+	// NoBuiltins disables upstream built-in tools for this call.
+	NoBuiltins bool
 	// OnDelta, when non-nil, receives each streamed text fragment.
 	OnDelta func(string)
 	// OnImage, when non-nil, receives each generated image (base64) as it
@@ -536,7 +538,7 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 	body := chatBody{
 		Model:                   model,
 		Messages:                wire,
-		CanUseTools:             true,
+		CanUseTools:             !opts.NoBuiltins,
 		ReasoningEffort:         reasoning,
 		ReplySuggestionsVersion: 1,
 	}
@@ -573,8 +575,10 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 		h.Set("x-duckai-response-id", uuid4())
 		h.Set("x-ddg-journey-id", uuidHex())
 		h.Set("x-duckai-continuation", "resubmit-context")
-		h.Set("x-duckai-tool-approval", "web-search")
-		h.Set("x-duckai-consent-purposes", "user-location,image-generation,web-search")
+		if !opts.NoBuiltins {
+			h.Set("x-duckai-tool-approval", "web-search")
+			h.Set("x-duckai-consent-purposes", "user-location,image-generation,web-search")
+		}
 		if c.hash1 != "" {
 			h.Set("x-vqd-hash-1", c.hash1)
 		}

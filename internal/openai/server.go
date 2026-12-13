@@ -294,7 +294,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// Function tools are emulated at the gateway (see tools.go); the
 	// upstream built-in tools (web search, image generation) are declared
 	// with OpenAI built-in tool types and can be forced with tool_choice.
-	fnTools, _, _ := splitTools(req.Tools)
+	fnTools, hasSearch, hasImage := splitTools(req.Tools)
 	forceBuiltin := forcedBuiltin(&req)
 	mode, forced := resolveToolChoice(&req)
 	toolsActive := len(fnTools) > 0 && mode != choiceNone && forceBuiltin == ""
@@ -356,15 +356,19 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if sysText != "" {
 		messages = applySystem(sysText, messages)
 	}
+	if toolsActive {
+		messages = appendToolReminder(messages, mode, forced)
+	}
 
-	opts := duck.Options{Reasoning: reasoning, ForceTool: forceBuiltin}
+	opts := duck.Options{Reasoning: reasoning, ForceTool: forceBuiltin,
+		NoBuiltins: forceBuiltin == "" && !hasSearch && !hasImage && (toolsActive || mode == choiceNone || rf.active())}
 	inputText := sysText
 	for _, m := range messages {
 		inputText += m.Text()
 	}
 
 	if req.Stream {
-		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, opts, inputText, &event, rf, stops, maxTok, count)
+		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, mode, forced, opts, inputText, &event, rf, stops, maxTok, count)
 		return
 	}
 
@@ -373,7 +377,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		case jsonMode:
 			return s.chatForJSON(r.Context(), model, messages, rf, opts)
 		case toolsActive:
-			return s.chatForTools(r.Context(), model, messages, fnTools, opts)
+			return s.chatForTools(r.Context(), model, messages, fnTools, mode, forced, opts)
 		default:
 			return s.Client.Chat(r.Context(), model, messages, opts)
 		}
@@ -418,29 +422,61 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// chatForTools runs a tools-active chat. If the model declines to use an
-// offered tool, it retries once with a corrective nudge, a standard
-// self-correction step for emulated tool calling.
-func (s *Server) chatForTools(ctx context.Context, model string, messages []duck.Message, tools []Tool, opts duck.Options) (*duck.Result, error) {
-	res, err := s.Client.Chat(ctx, model, messages, opts)
-	if err != nil {
-		return nil, err
+// chatForTools runs a tools-active chat, retrying if the model declines
+// an offered tool or an undeclared built-in tool hijacks the reply.
+func (s *Server) chatForTools(ctx context.Context, model string, messages []duck.Message, tools []Tool, mode toolChoiceMode, forced string, opts duck.Options) (*duck.Result, error) {
+	msgs := messages
+	var last *duck.Result
+	for attempt := 0; attempt < 4; attempt++ {
+		res, err := s.Client.Chat(ctx, model, msgs, opts)
+		if err != nil {
+			if last != nil && strings.TrimSpace(last.Text) != "" {
+				return stripBuiltins(last, opts.NoBuiltins), nil
+			}
+			return nil, err
+		}
+		last = res
+		if _, ok := parseToolCalls(res.Text, tools); ok {
+			return stripBuiltins(res, opts.NoBuiltins), nil
+		}
+		hijack := opts.NoBuiltins && builtinHijack(len(res.Images), len(res.Citations), len(res.Builtins))
+		mustCall := mode == choiceRequired || mode == choiceForced
+		if !hijack && !mustCall && !looksLikeRefusal(res.Text) {
+			return stripBuiltins(res, opts.NoBuiltins), nil
+		}
+		if attempt == 3 {
+			break
+		}
+		nudge := "This is a function-calling protocol: the client executes functions, you only output JSON naming the next function. Do not use built-in image generation or web search, and do not say a listed function is unavailable. Reply with ONLY the tool call JSON object in the required shape, with no other text."
+		if forced != "" {
+			nudge += " You MUST call the tool named " + forced + ". Reply in exactly this shape, filling in the arguments: {\"tool_calls\": [{\"name\": \"" + forced + "\", \"arguments\": {}}]}"
+		} else if !mustCall {
+			nudge += " If truly no listed tool covers the request, answer in plain text instead."
+		}
+		// Fresh retry: refusal history anchors the model, so restart
+		// from the original messages with the reminder last.
+		next := make([]duck.Message, 0, len(messages)+1)
+		next = append(next, messages...)
+		next = append(next, duck.Message{Role: "user", Content: nudge})
+		msgs = next
 	}
-	if _, ok := parseToolCalls(res.Text, tools); ok || !looksLikeRefusal(res.Text) {
-		return res, nil
+	last = stripBuiltins(last, opts.NoBuiltins)
+	if _, ok := parseToolCalls(last.Text, tools); !ok && strings.TrimSpace(last.Text) == "" {
+		return nil, errors.New("the model did not return a tool call or text reply")
 	}
-	nudge := "The tool is available to you in this conversation. Reply with ONLY the tool call JSON object in the required shape, with no other text."
-	messages2 := make([]duck.Message, 0, len(messages)+2)
-	messages2 = append(messages2, messages...)
-	messages2 = append(messages2,
-		duck.Message{Role: "assistant", Content: res.Text},
-		duck.Message{Role: "user", Content: nudge},
-	)
-	res2, err := s.Client.Chat(ctx, model, messages2, opts)
-	if err != nil {
-		return res, nil
+	return last, nil
+}
+
+// stripBuiltins drops undeclared built-in artifacts from a result.
+func stripBuiltins(res *duck.Result, strip bool) *duck.Result {
+	if !strip || res == nil {
+		return res
 	}
-	return res2, nil
+	res.Images = nil
+	res.Citations = nil
+	res.Builtins = nil
+	res.Text = citationRe.ReplaceAllString(res.Text, "")
+	return res
 }
 
 // chatForJSON runs a JSON-mode chat. The upstream has no JSON mode, so
@@ -624,7 +660,7 @@ func applySystem(sysText string, messages []duck.Message) []duck.Message {
 // emitted; otherwise deltas are forwarded live, with upstream citation
 // markers converted to annotations and generated images delivered as
 // markdown content deltas.
-func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, opts duck.Options, inputText string, event *Event, rf respFormat, stops []string, maxTok int, count int) {
+func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, mode toolChoiceMode, forced string, opts duck.Options, inputText string, event *Event, rf respFormat, stops []string, maxTok int, count int) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		event.Status = http.StatusInternalServerError
@@ -681,7 +717,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 		case jsonMode:
 			return s.chatForJSON(r.Context(), model, messages, rf, opts)
 		case toolsActive:
-			return s.chatForTools(r.Context(), model, messages, fnTools, opts)
+			return s.chatForTools(r.Context(), model, messages, fnTools, mode, forced, opts)
 		default:
 			return s.Client.Chat(r.Context(), model, messages, opts)
 		}
@@ -786,7 +822,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 	}
 
 	if toolsActive {
-		res, err := s.chatForTools(r.Context(), model, messages, fnTools, opts)
+		res, err := s.chatForTools(r.Context(), model, messages, fnTools, mode, forced, opts)
 		if err != nil {
 			fail(err)
 			return
@@ -931,4 +967,27 @@ func NewHTTPServer(addr string, s *Server) *http.Server {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+}
+
+// appendToolReminder puts the tool contract next to the latest request.
+func appendToolReminder(messages []duck.Message, mode toolChoiceMode, forced string) []duck.Message {
+	reminder := "\n\n[Function-calling protocol: the client executes functions, you only output JSON naming the next function. If a listed function covers this request, reply with ONLY the tool call JSON object. Never say a listed function is unavailable, and never use built-in image generation or web search instead."
+	if forced != "" {
+		reminder += " You MUST call " + forced + "."
+	} else if mode == choiceRequired {
+		reminder += " You MUST call at least one listed tool."
+	}
+	reminder += "]"
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "user" {
+			continue
+		}
+		if len(messages[i].Blocks) > 0 {
+			messages[i].Blocks = append(messages[i].Blocks, duck.Block{Kind: "text", Text: reminder})
+		} else {
+			messages[i].Content += reminder
+		}
+		return messages
+	}
+	return messages
 }
