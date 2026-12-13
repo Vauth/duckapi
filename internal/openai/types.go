@@ -30,6 +30,9 @@ type ChatRequest struct {
 	Seed                *int            `json:"seed,omitempty"`
 	Tools               []Tool          `json:"tools,omitempty"`
 	ToolChoice          json.RawMessage `json:"tool_choice,omitempty"`
+	ParallelToolCalls   *bool           `json:"parallel_tool_calls,omitempty"`
+	Functions           []ToolFunction  `json:"functions,omitempty"`
+	FunctionCall        json.RawMessage `json:"function_call,omitempty"`
 	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
 	ResponseFormat      json.RawMessage `json:"response_format,omitempty"`
 	User                string          `json:"user,omitempty"`
@@ -42,12 +45,14 @@ type StreamOptions struct {
 
 // ChatMessage is one message in a chat request or response.
 type ChatMessage struct {
-	Role        string          `json:"role"`
-	Content     json.RawMessage `json:"content,omitempty"`
-	Name        string          `json:"name,omitempty"`
-	ToolCalls   []ToolCall      `json:"tool_calls,omitempty"`
-	ToolCallID  string          `json:"tool_call_id,omitempty"`
-	Annotations []Annotation    `json:"annotations,omitempty"`
+	Role         string            `json:"role"`
+	Content      json.RawMessage   `json:"content"`
+	Refusal      *string           `json:"refusal"`
+	Name         string            `json:"name,omitempty"`
+	ToolCalls    []ToolCall        `json:"tool_calls,omitempty"`
+	FunctionCall *ToolCallFunction `json:"function_call,omitempty"`
+	ToolCallID   string            `json:"tool_call_id,omitempty"`
+	Annotations  []Annotation      `json:"annotations,omitempty"`
 }
 
 // Annotation is a citation attached to an assistant message.
@@ -168,10 +173,12 @@ type ChunkChoice struct {
 
 // ChunkDelta is the incremental content of a streaming chunk.
 type ChunkDelta struct {
-	Role        string          `json:"role,omitempty"`
-	Content     string          `json:"content,omitempty"`
-	ToolCalls   []ChunkToolCall `json:"tool_calls,omitempty"`
-	Annotations []Annotation    `json:"annotations,omitempty"`
+	Role         string            `json:"role,omitempty"`
+	Content      string            `json:"content,omitempty"`
+	Refusal      string            `json:"refusal,omitempty"`
+	ToolCalls    []ChunkToolCall   `json:"tool_calls,omitempty"`
+	FunctionCall *ToolCallFunction `json:"function_call,omitempty"`
+	Annotations  []Annotation      `json:"annotations,omitempty"`
 }
 
 // ChunkToolCall is a tool call inside a streaming delta.
@@ -203,10 +210,10 @@ type ErrorResponse struct {
 
 // ErrorDetail is the OpenAI error object.
 type ErrorDetail struct {
-	Message string `json:"message"`
-	Type    string `json:"type"`
-	Param   string `json:"param,omitempty"`
-	Code    string `json:"code,omitempty"`
+	Message string  `json:"message"`
+	Type    string  `json:"type"`
+	Param   *string `json:"param"`
+	Code    *string `json:"code"`
 }
 
 func estimateTokens(text string) int {

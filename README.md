@@ -17,7 +17,7 @@ Point any OpenAI client at duckapi and chat with the models Duck.ai offers — G
 - **Images and files in chat** — `image_url` content parts (http(s) URL or data URI; PNG, JPEG, WebP, GIF — JPEG and GIF are converted to PNG by the gateway, mirroring the Duck.ai web client, since the upstream accepts only PNG/WebP) and `file` parts (PDF only), forwarded to the model as attachments
 - **Built-in tools** — Duck.ai's own web search and image generation, declared with the OpenAI built-in tool types (`{"type": "web_search"}`, `{"type": "image_generation"}`) and forced with `tool_choice`; search results come back as `url_citation` annotations, generated images as inline markdown images in the reply
 - **Reasoning effort** — the standard `reasoning_effort` field switches between the service's Fast and Reasoning modes
-- **Tool calling** — function `tools` and `tool_choice` (auto, none, required, forced), with full tool-result round trips
+- **Tool calling** — function `tools` and `tool_choice` (auto, none, required, forced), `parallel_tool_calls`, legacy `functions`/`function_call`, with full tool-result round trips
 - **JSON mode** — `response_format` with `json_object` or `json_schema`, validated before it reaches the client
 - **Shaped replies** — `stop` sequences, `max_tokens` / `max_completion_tokens` and `n` (up to 5) are honoured with the matching finish reasons, in streaming and plain replies alike
 - **Live model list** — models are read from Duck.ai at runtime, never hardcoded

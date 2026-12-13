@@ -101,9 +101,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeError(w http.ResponseWriter, status int, message, typ, code, param string) {
-	writeJSON(w, status, ErrorResponse{Error: ErrorDetail{
-		Message: message, Type: typ, Code: code, Param: param,
-	}})
+	writeJSON(w, status, ErrorResponse{Error: errorDetail(message, typ, code, param)})
+}
+
+func errorDetail(message, typ, code, param string) ErrorDetail {
+	d := ErrorDetail{Message: message, Type: typ}
+	if code != "" {
+		d.Code = &code
+	}
+	if param != "" {
+		d.Param = &param
+	}
+	return d
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
@@ -294,6 +303,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	legacy := len(req.Tools) == 0 && len(req.Functions) > 0
+	if legacy {
+		for _, fn := range req.Functions {
+			req.Tools = append(req.Tools, Tool{Type: "function", Function: fn})
+		}
+		if len(req.ToolChoice) == 0 && len(req.FunctionCall) > 0 {
+			var name string
+			if json.Unmarshal(req.FunctionCall, &name) == nil {
+				switch name {
+				case "none", "auto":
+					req.ToolChoice = jsonString(name)
+				default:
+					req.ToolChoice = json.RawMessage(`{"type":"function","function":{"name":` + string(jsonString(name)) + `}}`)
+				}
+			} else {
+				var obj struct {
+					Name string `json:"name"`
+				}
+				if json.Unmarshal(req.FunctionCall, &obj) == nil && obj.Name != "" {
+					req.ToolChoice = json.RawMessage(`{"type":"function","function":{"name":` + string(jsonString(obj.Name)) + `}}`)
+				}
+			}
+		}
+	}
+	parallel := req.ParallelToolCalls == nil || *req.ParallelToolCalls
+	if legacy {
+		parallel = false
+	}
 	// Function tools are emulated at the gateway (see tools.go); the
 	// upstream built-in tools (web search, image generation) are declared
 	// with OpenAI built-in tool types and can be forced with tool_choice.
@@ -399,7 +436,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Stream {
-		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, mode, forced, opts, inputText, &event, rf, stops, maxTok, count)
+		s.streamChat(w, r, &req, model, messages, fnTools, toolsActive, mode, forced, opts, inputText, &event, rf, stops, maxTok, count, parallel, legacy)
 		return
 	}
 
@@ -432,7 +469,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			writeError(w, status, emsg, typ, code, "")
 			return
 		}
-		one := buildCompletion(model, res, fnTools, toolsActive, inputText, &event, shapeStops, shapeMax)
+		one := buildCompletion(model, res, fnTools, toolsActive, inputText, &event, shapeStops, shapeMax, parallel, legacy)
 		choice := one.Choices[0]
 		choice.Index = i
 		choices = append(choices, choice)
@@ -556,7 +593,7 @@ func jsonReplyOf(res *duck.Result, rf respFormat) (string, bool) {
 // applying tool-call detection when function tools are active, converting
 // web search citations to annotations, and appending generated images to
 // the content as markdown.
-func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive bool, inputText string, event *Event, stops []string, maxTok int) *ChatCompletion {
+func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive bool, inputText string, event *Event, stops []string, maxTok int, parallel, legacy bool) *ChatCompletion {
 	id := newID("chatcmpl")
 	created := time.Now().Unix()
 
@@ -565,13 +602,20 @@ func buildCompletion(model string, res *duck.Result, tools []Tool, toolsActive b
 	content := ""
 	if toolsActive {
 		if calls, ok := parseToolCalls(res.Text, tools); ok {
-			msg.ToolCalls = calls
-			finish = "tool_calls"
+			calls = limitCalls(calls, parallel)
+			if legacy {
+				fn := calls[0].Function
+				msg.FunctionCall = &fn
+				finish = "function_call"
+			} else {
+				msg.ToolCalls = calls
+				finish = "tool_calls"
+			}
 			event.ToolCall = true
 			content = mustJSON(calls)
 		}
 	}
-	if finish != "tool_calls" {
+	if finish != "tool_calls" && finish != "function_call" {
 		text, anns := applyCitations(res.Text, res.Citations)
 		if len(stops) > 0 || maxTok > 0 {
 			var fr string
@@ -700,7 +744,7 @@ func applySystem(sysText string, messages []duck.Message) []duck.Message {
 // emitted; otherwise deltas are forwarded live, with upstream citation
 // markers converted to annotations and generated images delivered as
 // markdown content deltas.
-func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, mode toolChoiceMode, forced string, opts duck.Options, inputText string, event *Event, rf respFormat, stops []string, maxTok int, count int) {
+func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatRequest, model string, messages []duck.Message, fnTools []Tool, toolsActive bool, mode toolChoiceMode, forced string, opts duck.Options, inputText string, event *Event, rf respFormat, stops []string, maxTok int, count int, parallel, legacy bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		event.Status = http.StatusInternalServerError
@@ -795,6 +839,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 			send(c)
 			finish := "stop"
 			if calls, ok := parseToolCalls(res.Text, fnTools); ok && toolsActive {
+				calls = limitCalls(calls, parallel)
 				event.ToolCall = true
 				deltas := make([]ChunkToolCall, len(calls))
 				for j, call := range calls {
@@ -870,15 +915,25 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 		event.Status = http.StatusOK
 		startStream()
 		if calls, ok := parseToolCalls(res.Text, fnTools); ok {
+			calls = limitCalls(calls, parallel)
 			event.ToolCall = true
 			c := base()
 			deltas := make([]ChunkToolCall, len(calls))
 			for i, call := range calls {
 				deltas[i] = ChunkToolCall{Index: i, ID: call.ID, Type: "function", Function: call.Function}
 			}
-			c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{ToolCalls: deltas}}}
+			if legacy {
+				fn := calls[0].Function
+				c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{FunctionCall: &fn}}}
+			} else {
+				c.Choices = []ChunkChoice{{Index: 0, Delta: ChunkDelta{ToolCalls: deltas}}}
+			}
 			send(c)
-			finishStream("tool_calls", usage(mustJSON(calls)))
+			finish := "tool_calls"
+			if legacy {
+				finish = "function_call"
+			}
+			finishStream(finish, usage(mustJSON(calls)))
 			return
 		}
 		content, anns := applyCitations(res.Text, res.Citations)
@@ -969,10 +1024,19 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *ChatReq
 			event.ToolCall = true
 		}
 	}
-	event.Status = http.StatusOK
 	if err != nil {
+		// Mid-stream failure: headers are already sent, so emit an SSE
+		// error object instead of a clean stop chunk.
+		status, emsg, typ, code := upstreamError(err)
+		event.Status = status
 		event.Err = err.Error()
+		b, _ := json.Marshal(ErrorResponse{Error: errorDetail(emsg, typ, code, "")})
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+		return
 	}
+	event.Status = http.StatusOK
 	finish := "stop"
 	if shaper.finish != "" {
 		finish = shaper.finish
@@ -1025,4 +1089,11 @@ func appendToolReminder(messages []duck.Message, mode toolChoiceMode, forced str
 		return messages
 	}
 	return messages
+}
+
+func limitCalls(calls []ToolCall, parallel bool) []ToolCall {
+	if !parallel && len(calls) > 1 {
+		return calls[:1]
+	}
+	return calls
 }

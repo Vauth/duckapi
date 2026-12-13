@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -43,6 +44,8 @@ type EventMsg struct{ Event openai.Event }
 
 type tickMsg struct{}
 
+type resetMsg struct{ err error }
+
 type model struct {
 	addr      string
 	modelName string
@@ -58,6 +61,8 @@ type model struct {
 	height    int
 	onReset   func() (int, error)
 	notice    string
+	noticeAt  time.Time
+	resetting bool
 }
 
 func (m model) Init() tea.Cmd {
@@ -73,11 +78,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "c":
 			m.events = nil
 		case "r":
-			if m.onReset != nil {
-				if _, err := m.onReset(); err != nil {
-					m.notice = "session reset failed"
-				} else {
-					m.notice = "session reset at " + time.Now().Format("15:04:05")
+			if m.onReset != nil && !m.resetting {
+				m.resetting = true
+				m.notice = "resetting session…"
+				m.noticeAt = time.Now()
+				reset := m.onReset
+				return m, func() tea.Msg {
+					_, err := reset()
+					return resetMsg{err: err}
 				}
 			}
 		}
@@ -100,7 +108,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(m.events) > 14 {
 			m.events = m.events[len(m.events)-14:]
 		}
+	case resetMsg:
+		m.resetting = false
+		m.noticeAt = time.Now()
+		if msg.err != nil {
+			m.notice = "session reset failed"
+		} else {
+			m.notice = "session reset at " + time.Now().Format("15:04:05")
+		}
 	case tickMsg:
+		if m.notice != "" && !m.resetting && time.Since(m.noticeAt) > 5*time.Second {
+			m.notice = ""
+		}
 		return m, tea.Tick(time.Second, func(time.Time) tea.Msg { return tickMsg{} })
 	}
 	return m, nil
@@ -194,9 +213,9 @@ func (m model) View() string {
 		lines = append(lines, styleMuted.Render("waiting for requests…"))
 	}
 	for _, e := range events {
-		lines = append(lines, formatEvent(e, compact, effW-4))
+		lines = append(lines, formatEvent(e, compact, effW-8))
 	}
-	sections = append(sections, styleLog.Render(strings.Join(lines, "\n")))
+	sections = append(sections, styleLog.Width(effW-6).Render(strings.Join(lines, "\n")))
 	footer := "q quit · c clear log · r reset session"
 	if m.notice != "" {
 		footer += " — " + m.notice
@@ -204,7 +223,13 @@ func (m model) View() string {
 	sections = append(sections, ansi.Truncate(styleMuted.Render(footer), effW, "…"))
 
 	out := lipgloss.JoinVertical(lipgloss.Left, sections...)
-	return lipgloss.NewStyle().MaxWidth(effW).Render(out)
+	outLines := strings.Split(out, "\n")
+	for i := range outLines {
+		line := ansi.Truncate(outLines[i], effW, "")
+		plain := strings.TrimRight(ansi.Strip(line), " ")
+		outLines[i] = ansi.Truncate(line, lipgloss.Width(plain), "")
+	}
+	return strings.Join(outLines, "\n")
 }
 
 func formatEvent(e openai.Event, compact bool, budget int) string {
@@ -255,11 +280,15 @@ func IsTerminal() bool {
 // Run starts the HTTP server with the terminal dashboard and blocks until
 // the user quits.
 func Run(addr, modelName, version string, srv *openai.Server, httpSrv *http.Server) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
 	m := model{addr: addr, modelName: modelName, version: version, started: time.Now(), width: 100, onReset: srv.Client.Reset}
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	srv.OnEvent = func(e openai.Event) { p.Send(EventMsg{Event: e}) }
 	errCh := make(chan error, 1)
-	go func() { errCh <- httpSrv.ListenAndServe() }()
+	go func() { errCh <- httpSrv.Serve(ln) }()
 	if _, err := p.Run(); err != nil {
 		return err
 	}
@@ -284,8 +313,12 @@ func RunHeadless(addr, modelName, version string, srv *openai.Server, httpSrv *h
 		}
 		fmt.Println(line)
 	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
 	errCh := make(chan error, 1)
-	go func() { errCh <- httpSrv.ListenAndServe() }()
+	go func() { errCh <- httpSrv.Serve(ln) }()
 	fmt.Printf("duckapi v%s listening on http://%s/v1 (model %s)\n", version, addr, modelName)
 
 	sigCh := make(chan os.Signal, 1)

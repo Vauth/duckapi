@@ -121,9 +121,9 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	}
 	if u, err := neturl.Parse(url); err != nil || u.Host == "" {
 		return duck.Block{}, "image_url is not a valid URL"
-	} else if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+	} else if ip := net.ParseIP(u.Hostname()); ip != nil && !isPublicIP(ip) {
 		return duck.Block{}, "image_url must not point to a private or loopback address"
-	} else if u.Hostname() == "localhost" {
+	} else if h := strings.ToLower(u.Hostname()); h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
 		return duck.Block{}, "image_url must not point to a private or loopback address"
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -132,7 +132,7 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	if err != nil {
 		return duck.Block{}, "image_url could not be fetched"
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := safeImageClient.Do(req)
 	if err != nil {
 		return duck.Block{}, "image_url could not be fetched: " + err.Error()
 	}
@@ -700,4 +700,66 @@ func dropAnnsPast(anns []Annotation, runeLen int) []Annotation {
 		}
 	}
 	return kept
+}
+
+// isPublicIP reports whether ip is a globally routable unicast address.
+func isPublicIP(ip net.IP) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+// safeImageClient fetches image URLs with DNS-rebinding protection: the
+// host is resolved at dial time, every resolved address must be public,
+// and the connection goes to a validated address. Redirects re-enter the
+// same dialer, so each hop is checked.
+var safeImageClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			var ips []net.IP
+			if ip := net.ParseIP(host); ip != nil {
+				ips = []net.IP{ip}
+			} else {
+				addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+				if err != nil {
+					return nil, err
+				}
+				for _, a := range addrs {
+					ips = append(ips, a.IP)
+				}
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no addresses for %s", host)
+			}
+			for _, ip := range ips {
+				if !isPublicIP(ip) {
+					return nil, fmt.Errorf("image_url resolves to a non-public address")
+				}
+			}
+			d := net.Dialer{Timeout: 10 * time.Second}
+			var lastErr error
+			for _, ip := range ips {
+				conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			return fmt.Errorf("redirect to unsupported scheme")
+		}
+		return nil
+	},
 }
