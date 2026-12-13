@@ -45,7 +45,24 @@ type Server struct {
 	modelMu      sync.Mutex
 	modelIDs     []string
 	modelFetched time.Time
+
+	chatOnce sync.Once
+	chatSem  chan struct{}
 }
+
+// acquireChat takes one of the bounded chat-handling slots, or reports
+// false when the client disconnects while waiting.
+func (s *Server) acquireChat(ctx context.Context) bool {
+	s.chatOnce.Do(func() { s.chatSem = make(chan struct{}, 8) })
+	select {
+	case s.chatSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) releaseChat() { <-s.chatSem }
 
 // Handler returns the HTTP handler with all routes mounted.
 func (s *Server) Handler() http.Handler {
@@ -57,7 +74,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.handleChat))
 	mux.HandleFunc("POST /admin/reset-session", s.auth(s.handleResetSession))
 	mux.HandleFunc("/", s.handleFallback)
-	return requestID(cors(recoverJSON(mux)))
+	return recoverJSON(requestID(cors(mux)))
 }
 
 // handleFallback answers every unmatched route with the OpenAI error
@@ -89,14 +106,42 @@ func requestID(next http.Handler) http.Handler {
 // recoverJSON turns a handler panic into a JSON 500 instead of a dropped
 // connection. A panic after headers were sent cannot change the status;
 // the stream simply ends.
+// statusWriter records whether headers were sent, so panic recovery
+// never appends a JSON error to a stream that already started. Flush is
+// forwarded so streaming handlers keep their http.Flusher.
+type statusWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	w.wrote = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		w.wrote = true
+		f.Flush()
+	}
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func recoverJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := &statusWriter{ResponseWriter: w}
 		defer func() {
-			if recover() != nil {
-				writeError(w, http.StatusInternalServerError, "internal server error", "server_error", "", "")
+			if recover() != nil && !sw.wrote {
+				writeError(sw, http.StatusInternalServerError, "internal server error", "server_error", "", "")
 			}
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(sw, r)
 	})
 }
 
@@ -190,7 +235,15 @@ func (s *Server) models(ctx context.Context) ([]string, error) {
 	if s.modelIDs != nil && time.Since(s.modelFetched) < time.Minute {
 		return s.modelIDs, nil
 	}
-	ids, err := s.Client.Models(ctx)
+	fetchCtx := ctx
+	if s.modelIDs != nil {
+		// A stale list beats blocking behind a long chat: bound the
+		// refresh and fall back to the cache on any failure.
+		var cancel context.CancelFunc
+		fetchCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	ids, err := s.Client.Models(fetchCtx)
 	if err != nil {
 		if s.modelIDs != nil {
 			return s.modelIDs, nil

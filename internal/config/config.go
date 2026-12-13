@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/url"
+	"os"
 	"strconv"
 )
 
@@ -53,6 +55,16 @@ func Parse(args []string) (*Config, error) {
 	}
 	if cfg.Host == "" {
 		return nil, fmt.Errorf("host must not be empty")
+	}
+	if cfg.APIKey == "" {
+		cfg.APIKey = os.Getenv("DUCKAPI_API_KEY")
+	}
+	if cfg.Proxy != "" {
+		u, err := url.Parse(cfg.Proxy)
+		if err != nil || u.Host == "" ||
+			(u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5") {
+			return nil, fmt.Errorf("invalid proxy URL (want http, https or socks5 with a host)")
+		}
 	}
 	return cfg, nil
 }

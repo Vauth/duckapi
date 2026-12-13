@@ -17,7 +17,6 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -143,7 +142,10 @@ func errStatus(status int, format string, args ...any) *Error {
 // Client is a Duck.ai session. It is safe for concurrent use; calls are
 // serialised because the challenge state is bound to the session.
 type Client struct {
-	mu         sync.Mutex
+	// sem serialises session use (one upstream session); acquisition is
+	// context-aware so a queued call whose client disconnects leaves
+	// the queue instead of spending upstream budget later.
+	sem        chan struct{}
 	model      string
 	proxy      string
 	userAgent  string
@@ -182,6 +184,7 @@ func New(model, proxy string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
+		sem:       make(chan struct{}, 1),
 		model:     model,
 		proxy:     proxy,
 		userAgent: UserAgent,
@@ -228,7 +231,11 @@ func newTransport(proxy string) (tls_client.HttpClient, error) {
 	}
 	hc, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), options...)
 	if err != nil {
-		return nil, errf("http client: %v", err)
+		msg := err.Error()
+		if proxy != "" {
+			msg = strings.ReplaceAll(msg, proxy, "<proxy>")
+		}
+		return nil, errf("http client: %s", msg)
 	}
 	return hc, nil
 }
@@ -238,8 +245,8 @@ func newTransport(proxy string) (tls_client.HttpClient, error) {
 // behaves exactly like a freshly started client. Manual only — nothing
 // in the client calls it in response to an upstream error.
 func (c *Client) Reset() (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.sem <- struct{}{}
+	defer func() { <-c.sem }()
 	hc, err := newTransport(c.proxy)
 	if err != nil {
 		return c.generation, err
@@ -515,8 +522,12 @@ type chatBody struct {
 // challenge covers transient rejections and server errors, as long as no
 // output was streamed yet.
 func (c *Client) Chat(ctx context.Context, model string, messages []Message, opts Options) (*Result, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.sem }()
 
 	if model == "" {
 		model = c.model
@@ -659,16 +670,16 @@ func parseSSE(r io.Reader, onDelta func(string), onImage func(string)) (*Result,
 		}
 		switch {
 		case obj["role"] == "tool-invocation" && obj["state"] == "call":
-			if name, _ := obj["toolName"].(string); name != "" {
+			if name, _ := obj["toolName"].(string); name != "" && len(res.Builtins) < 16 {
 				res.Builtins = append(res.Builtins, name)
 			}
 		case obj["role"] == "tool-invocation" && obj["state"] == "result":
-			if d, ok := obj["data"].(map[string]any); ok {
+			if d, ok := obj["data"].(map[string]any); ok && len(res.Citations) < 128 {
 				res.Citations = append(res.Citations, parseCitations(d)...)
 			}
 		case obj["role"] == "ui-component" && obj["name"] == "generate-image":
 			if d, ok := obj["data"].(map[string]any); ok {
-				if b64, _ := d["b64Image"].(string); b64 != "" {
+				if b64, _ := d["b64Image"].(string); b64 != "" && len(res.Images) < 8 && len(b64) <= 32<<20 {
 					res.Images = append(res.Images, b64)
 					if onImage != nil {
 						onImage(b64)
@@ -694,7 +705,7 @@ func parseSSE(r io.Reader, onDelta func(string), onImage func(string)) (*Result,
 			}
 		}
 		if msg != "" {
-			if out.Len()+len(msg) > 64<<20 {
+			if out.Len()+len(msg) > 16<<20 {
 				res.Text = out.String()
 				return res, errf("stream exceeded size limit")
 			}
@@ -741,8 +752,12 @@ func strOf(v any) string {
 
 // Models returns the live model ids offered by the service.
 func (c *Client) Models(ctx context.Context) ([]string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.sem }()
 	h := c.baseHeaders()
 	h.Set("Accept", "application/json")
 	resp, err := c.get(ctx, ModelsURL, h)

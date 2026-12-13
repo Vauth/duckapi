@@ -21,6 +21,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		event.Latency = time.Since(start)
 		s.emit(event)
 	}()
+	// Bound concurrent chat handling so parallel 96 MB bodies and image
+	// decodes cannot exhaust memory; excess requests wait, and a client
+	// that disconnects while waiting frees its place at once.
+	if !s.acquireChat(r.Context()) {
+		event.Status = 499
+		event.Err = "client disconnected while queued"
+		return
+	}
+	defer s.releaseChat()
 
 	var req ChatRequest
 	// The cap fits the documented attachment limits (5 images at 10 MB
@@ -90,8 +99,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Legacy functions merge into tools (never silently dropped when
+	// both are sent); the legacy response shape applies only when the
+	// request used functions alone.
 	legacy := len(req.Tools) == 0 && len(req.Functions) > 0
-	if legacy {
+	if len(req.Functions) > 0 {
 		for _, fn := range req.Functions {
 			req.Tools = append(req.Tools, Tool{Type: "function", Function: fn})
 		}
@@ -113,6 +125,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	if len(req.Functions) == 0 && len(req.FunctionCall) > 0 && string(req.FunctionCall) != "null" {
+		event.Status = http.StatusBadRequest
+		event.Err = "function_call without functions"
+		writeError(w, http.StatusBadRequest, "function_call requires at least one function", "invalid_request_error", "", "function_call")
+		return
 	}
 	parallel := req.ParallelToolCalls == nil || *req.ParallelToolCalls
 	if legacy {
@@ -150,7 +168,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, choiceErr, "invalid_request_error", "", "tool_choice")
 		return
 	}
-	if (mode == choiceRequired || mode == choiceForced) && len(fnTools) == 0 && forceBuiltin == "" {
+	if mode == choiceRequired && len(fnTools) == 0 && forceBuiltin == "" {
+		// Required with one declared built-in forces that built-in;
+		// with both declared the model chooses between them.
+		switch {
+		case hasSearch && !hasImage:
+			forceBuiltin = "WebSearch"
+		case hasImage && !hasSearch:
+			forceBuiltin = "GenerateImage"
+		case !hasSearch && !hasImage:
+			event.Status = http.StatusBadRequest
+			event.Err = "tool_choice without tools"
+			writeError(w, http.StatusBadRequest, "tool_choice requires at least one tool", "invalid_request_error", "", "tool_choice")
+			return
+		}
+	}
+	if mode == choiceForced && len(fnTools) == 0 {
 		event.Status = http.StatusBadRequest
 		event.Err = "tool_choice without tools"
 		writeError(w, http.StatusBadRequest, "tool_choice requires at least one function tool", "invalid_request_error", "", "tool_choice")

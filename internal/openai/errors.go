@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -37,6 +38,9 @@ func errorDetail(message, typ, code, param string) ErrorDetail {
 // a persistent 429 is the rate limit (the daily limit resets at
 // midnight UTC).
 func upstreamError(err error) (int, string, string, string) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return 499, "the client disconnected or the request timed out", "api_error", ""
+	}
 	msg := err.Error()
 	var de *duck.Error
 	if errors.As(err, &de) {

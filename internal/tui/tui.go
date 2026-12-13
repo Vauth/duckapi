@@ -241,7 +241,8 @@ func (m model) View() string {
 // so a crafted model name or error cannot inject terminal controls.
 func cleanText(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f ||
+			r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
 			return -1
 		}
 		return r
@@ -339,7 +340,7 @@ func RunHeadless(addr, modelName, version string, srv *openai.Server, httpSrv *h
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.Serve(ln) }()
-	fmt.Printf("duckapi v%s listening on http://%s/v1 (model %s)\n", version, addr, modelName)
+	fmt.Printf("duckapi v%s listening on http://%s/v1 (model %s)\n", version, cleanText(addr), cleanText(modelName))
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

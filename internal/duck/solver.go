@@ -107,6 +107,7 @@ func (s *solver) solve(challengeB64, userAgent string, profile map[string]any) (
 		if _, err := s.vm.RunString("void 0"); err != nil {
 			return nil, 0, fmt.Errorf("challenge failed: %w", err)
 		}
+		time.Sleep(time.Millisecond)
 	}
 	if e := s.vm.Get("__err"); !goja.IsNull(e) && !goja.IsUndefined(e) {
 		return nil, 0, fmt.Errorf("challenge failed: %s", e.String())

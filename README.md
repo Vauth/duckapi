@@ -62,7 +62,7 @@ duckapi [--host 127.0.0.1] [--port 8080] [--model gpt-6-luna]
 | `--port` | Listen port (default `8080`) |
 | `--model` | Default model when a request doesn't name one |
 | `--proxy` | Proxy for all upstream requests (`http`, `https`, `socks5`); `HTTPS_PROXY` / `HTTP_PROXY` are honoured when unset |
-| `--api-key` | Require `Authorization: Bearer <key>` from clients |
+| `--api-key` | Require `Authorization: Bearer <key>` from clients (or set `DUCKAPI_API_KEY`) |
 | `--no-tui` | Disable the dashboard and log to stdout |
 | `--version` | Print the version and exit |
 
@@ -72,7 +72,7 @@ In the dashboard: `q` quits, `c` clears the log, `r` resets the session.
 
 - **Function tool calling is emulated at the gateway.** The upstream endpoint doesn't accept tool definitions, so duckapi describes the tools to the model with an exact JSON reply contract and converts a conforming reply into OpenAI `tool_calls`, with up to three corrective retries if the model first declines or an undeclared built-in hijacks the reply. While function tools are active, upstream built-in tools are disabled for the call so they cannot hijack the reply; they still work when declared or forced. Strong instruction-following models work best. The built-in tools above are the service's own and are not emulated.
 - **Reasoning effort has two gears upstream** — Fast and Reasoning. `reasoning_effort` maps `none` to Fast and `minimal` / `low` / `medium` / `high` / `xhigh` to Reasoning.
-- **Token usage is estimated** from the text with a word-based estimator — the upstream service doesn't report token counts.
+- **Token usage is estimated** from the text with a heuristic estimator (words, punctuation, CJK and emoji) — the upstream service doesn't report token counts.
 - **JSON mode is emulated the same way** — an instruction asks for a bare JSON reply and the gateway validates it, with one corrective retry; if the model still doesn't produce valid JSON the request fails with an error rather than returning invalid JSON. With `json_schema` the schema is passed to the model; validation guarantees valid JSON, not schema conformance. Function tools take precedence when both are requested.
 - **Upstream refusals are named plainly** — a rate-limit hit returns a 429 whose message gives the daily-limit reset (midnight UTC) with a matching `Retry-After` header, and a 451 is returned as-is with a message explaining that Duck.ai does not serve the current network.
 - Sampling parameters (`temperature`, `top_p`, …) are accepted and range-checked per the OpenAI schema; the upstream service doesn't expose them, so they don't change generation. The same applies to `seed`, `metadata`, `store`, `service_tier` and `prediction`: accepted and validated, with no upstream effect.
@@ -84,7 +84,9 @@ In the dashboard: `q` quits, `c` clears the log, `r` resets the session.
 - **Daily budget** — Duck.ai's free anonymous usage carries a daily budget that resets at midnight UTC. duckapi is anonymous usage and spends from the same budget; when it is spent, requests return a 429 until the reset.
 - **Images** — at most 3 per message and 5 across a conversation (upstream limits, enforced by the gateway with a clear error), each capped at 10 MB. PNG and WebP are sent as-is; JPEG and GIF are converted to PNG first, as the Duck.ai web client does — the upstream accepts only PNG/WebP images.
 - **Files** — PDF only, at most 5 MB per file (enforced by the gateway); the upstream also allows at most 3 files and 15 pages per file on the free tier.
-- **One session** — the gateway holds a single upstream session, so chats are answered one at a time; a concurrent chat waits for the one before it.
+- **One session** — the gateway holds a single upstream session, so chats are answered one at a time; a concurrent chat waits for the one before it, and a client that disconnects while queued leaves the queue without spending budget.
+- **Model timestamps** — the upstream model list reports no creation dates, so the `created` field of model objects is a fixed placeholder.
+- **Exposure** — the gateway binds `127.0.0.1` by default. If you bind a wider host, set `--api-key` (or `DUCKAPI_API_KEY`); without a key anyone who can reach the port can chat and reset the session.
 - **Restricted model** — `claude-sonnet-5-5` appears in the live model list but is restricted by the upstream itself and returns its 404.
 
 ## Build from source
@@ -92,7 +94,7 @@ In the dashboard: `q` quits, `c` clears the log, `r` resets the session.
 ```bash
 make build   # host binary into dist/
 make cross   # all platforms into dist/
-make test    # unit tests, including challenge-solver verification
+make vet     # go vet plus a format check
 ```
 
 Releases are built by GitHub Actions: pushing a tag like `v1.0.0` builds every platform, stamps the version into the binaries, and publishes them to a GitHub Release with checksums.

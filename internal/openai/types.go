@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // ChatRequest is the POST /v1/chat/completions request body.
@@ -42,14 +43,18 @@ type ChatRequest struct {
 	ServiceTier         string          `json:"service_tier,omitempty"`
 	Prediction          json.RawMessage `json:"prediction,omitempty"`
 	User                string          `json:"user,omitempty"`
+	SafetyIdentifier    string          `json:"safety_identifier,omitempty"`
+	PromptCacheKey      string          `json:"prompt_cache_key,omitempty"`
+	Verbosity           string          `json:"verbosity,omitempty"`
 }
 
 // AudioParams is the audio output configuration. The upstream cannot
 // produce audio, so the field is accepted and validated, and replies
 // carry audio:null (see README).
 type AudioParams struct {
-	Voice  string `json:"voice"`
-	Format string `json:"format"`
+	// Voice is a voice name or a custom voice object ({"id": "..."}).
+	Voice  json.RawMessage `json:"voice"`
+	Format string          `json:"format"`
 }
 
 // AudioOutput is the audio payload of an assistant message. It is always
@@ -129,8 +134,9 @@ func (m *ChatMessage) Text() (string, bool) {
 		return s, false
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Refusal string `json:"refusal"`
 	}
 	if err := json.Unmarshal(m.Content, &parts); err != nil {
 		return "", true
@@ -140,6 +146,8 @@ func (m *ChatMessage) Text() (string, bool) {
 	for _, p := range parts {
 		if p.Type == "text" {
 			sb.WriteString(p.Text)
+		} else if p.Type == "refusal" {
+			sb.WriteString(p.Refusal)
 		} else {
 			unsupported = true
 		}
@@ -266,11 +274,28 @@ type ErrorDetail struct {
 	Code    *string `json:"code"`
 }
 
+// estimateTokens approximates a BPE token count. The word term fits
+// English prose; punctuation, CJK and emoji terms correct the cases a
+// word count badly undercounts (code, JSON, unspaced scripts). Every
+// term is non-decreasing as text grows, which truncateTokens relies on.
 func estimateTokens(text string) int {
 	n := 0
 	for _, w := range strings.Fields(text) {
 		n += 1 + (len([]rune(w))-1)/5
 	}
+	punct, cjk, emoji := 0, 0, 0
+	for _, r := range text {
+		switch {
+		case r >= 0x4e00 && r <= 0x9fff || r >= 0x3040 && r <= 0x30ff ||
+			r >= 0xac00 && r <= 0xd7af:
+			cjk++
+		case r >= 0x1f300:
+			emoji++
+		case unicode.IsPunct(r) || unicode.IsSymbol(r):
+			punct++
+		}
+	}
+	n += punct/2 + cjk*2/3 + emoji
 	if n == 0 && text != "" {
 		return 1
 	}

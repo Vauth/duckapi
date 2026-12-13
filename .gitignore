@@ -1,4 +1,6 @@
 dist/
+*.test
+coverage.out
 *.zip
 .DS_Store
 *.exe
