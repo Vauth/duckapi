@@ -36,7 +36,8 @@ type rawPart struct {
 	Type     string `json:"type"`
 	Text     string `json:"text"`
 	ImageURL *struct {
-		URL string `json:"url"`
+		URL    string `json:"url"`
+		Detail string `json:"detail"`
 	} `json:"image_url"`
 	File *struct {
 		Filename string `json:"filename"`
@@ -73,7 +74,9 @@ func resolveBlocks(ctx context.Context, m *ChatMessage) ([]duck.Block, string) {
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
-			blocks = append(blocks, duck.Block{Kind: "text", Text: p.Text})
+			if p.Text != "" {
+				blocks = append(blocks, duck.Block{Kind: "text", Text: p.Text})
+			}
 		case "image_url":
 			images++
 			if images > 3 {
@@ -81,6 +84,11 @@ func resolveBlocks(ctx context.Context, m *ChatMessage) ([]duck.Block, string) {
 			}
 			if p.ImageURL == nil || p.ImageURL.URL == "" {
 				return nil, "image_url part is missing its url"
+			}
+			switch p.ImageURL.Detail {
+			case "", "auto", "low", "high":
+			default:
+				return nil, "image_url detail must be auto, low or high"
 			}
 			b, errMsg := resolveImage(ctx, p.ImageURL.URL)
 			if errMsg != "" {
@@ -117,7 +125,7 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 		if errMsg := checkBase64Size(b64); errMsg != "" {
 			return duck.Block{}, errMsg
 		}
-		data, err := base64.StdEncoding.DecodeString(b64)
+		data, err := base64.StdEncoding.DecodeString(stripSpace(b64))
 		if err != nil {
 			return duck.Block{}, "image data URI is not valid base64"
 		}
@@ -126,7 +134,7 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 		}
 		return imageBlock(mt, data)
 	}
-	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+	if lower := strings.ToLower(url); !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "http://") {
 		return duck.Block{}, "image_url must be an http(s) URL or a data URI"
 	}
 	if u, err := neturl.Parse(url); err != nil || u.Host == "" {
@@ -144,7 +152,7 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	}
 	resp, err := safeImageClient.Do(req)
 	if err != nil {
-		return duck.Block{}, "image_url could not be fetched: " + err.Error()
+		return duck.Block{}, "image_url could not be fetched"
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -230,7 +238,7 @@ func resolveFile(filename, fileData string) (duck.Block, string) {
 	if err := checkBase64Size(b64); err != "" {
 		return duck.Block{}, err
 	}
-	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	data, err := base64.StdEncoding.DecodeString(stripSpace(b64))
 	if err != nil {
 		return duck.Block{}, "file_data must be base64-encoded"
 	}
@@ -240,11 +248,11 @@ func resolveFile(filename, fileData string) (duck.Block, string) {
 		}
 		return r
 	}, filename))
-	if filename == "" || filename == "." || filename == "/" {
+	if filename == "" || filename == "." || filename == ".." || filename == "/" {
 		filename = "document.pdf"
 	}
-	if len(filename) > 255 {
-		filename = filename[:255]
+	if r := []rune(filename); len(r) > 255 {
+		filename = string(r[:255])
 	}
 	// The upstream takes the file's true type, as the web client sends
 	// it: the declared data-URI type wins, then the filename extension.
@@ -283,6 +291,16 @@ func splitDataURI(uri string) (mime, b64 string, ok bool) {
 		mt = mt[:i]
 	}
 	return strings.ToLower(strings.TrimSpace(mt)), data, true
+}
+
+// stripSpace removes whitespace some clients wrap base64 payloads with.
+func stripSpace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func checkBase64Size(b64 string) string {

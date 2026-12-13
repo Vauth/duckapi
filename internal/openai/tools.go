@@ -46,6 +46,7 @@ func resolveToolChoice(req *ChatRequest) (toolChoiceMode, string, string) {
 	}
 	var obj struct {
 		Type     string `json:"type"`
+		Name     string `json:"name"`
 		Function struct {
 			Name string `json:"name"`
 		} `json:"function"`
@@ -53,6 +54,9 @@ func resolveToolChoice(req *ChatRequest) (toolChoiceMode, string, string) {
 	if err := json.Unmarshal(req.ToolChoice, &obj); err == nil {
 		if obj.Type == "function" && obj.Function.Name != "" {
 			return choiceForced, obj.Function.Name, ""
+		}
+		if obj.Type == "function" && obj.Name != "" {
+			return choiceForced, obj.Name, ""
 		}
 		if obj.Type == "web_search" || obj.Type == "web_search_preview" || obj.Type == "image_generation" {
 			return choiceAuto, "", ""
@@ -73,7 +77,7 @@ func toolInstructions(tools []Tool, mode toolChoiceMode, forced string) string {
 			sb.WriteString(": ")
 			sb.WriteString(t.Function.Description)
 		}
-		if len(t.Function.Parameters) > 0 {
+		if len(t.Function.Parameters) > 0 && string(t.Function.Parameters) != "null" {
 			sb.WriteString("\n  Parameters (JSON Schema): ")
 			sb.Write(t.Function.Parameters)
 		}
@@ -224,7 +228,12 @@ func normaliseArguments(raw json.RawMessage) string {
 		b, _ := json.Marshal(map[string]any{"value": s})
 		return string(b)
 	}
-	return compactJSON(string(raw))
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "{") {
+		return compactJSON(trimmed)
+	}
+	b, _ := json.Marshal(map[string]json.RawMessage{"value": json.RawMessage(trimmed)})
+	return string(b)
 }
 
 func compactJSON(s string) string {

@@ -109,7 +109,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(req.ToolChoice) == 0 && len(req.FunctionCall) > 0 {
 			var name string
-			if json.Unmarshal(req.FunctionCall, &name) == nil {
+			if json.Unmarshal(req.FunctionCall, &name) == nil && name != "" {
 				switch name {
 				case "none", "auto":
 					req.ToolChoice = jsonString(name)
@@ -122,6 +122,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				}
 				if json.Unmarshal(req.FunctionCall, &obj) == nil && obj.Name != "" {
 					req.ToolChoice = json.RawMessage(`{"type":"function","function":{"name":` + string(jsonString(obj.Name)) + `}}`)
+				} else {
+					event.Status = http.StatusBadRequest
+					event.Err = "function_call malformed"
+					writeError(w, http.StatusBadRequest, "function_call must be \"none\", \"auto\" or an object naming a function", "invalid_request_error", "", "function_call")
+					return
 				}
 			}
 		}
@@ -161,6 +166,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	fnTools, hasSearch, hasImage := splitTools(req.Tools)
 	forceBuiltin := forcedBuiltin(&req)
+	if (forceBuiltin == "WebSearch" && !hasSearch) || (forceBuiltin == "GenerateImage" && !hasImage) {
+		event.Status = http.StatusBadRequest
+		event.Err = "forced built-in not declared"
+		writeError(w, http.StatusBadRequest, "tool_choice names a built-in tool that is not declared in tools", "invalid_request_error", "", "tool_choice")
+		return
+	}
 	mode, forced, choiceErr := resolveToolChoice(&req)
 	if choiceErr != "" {
 		event.Status = http.StatusBadRequest
@@ -226,16 +237,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, rfErr, "invalid_request_error", "", "response_format")
 		return
 	}
-	maxTok := 0
+	maxTok, maxParam := 0, "max_tokens"
 	if req.MaxCompletionTokens != nil {
-		maxTok = *req.MaxCompletionTokens
+		maxTok, maxParam = *req.MaxCompletionTokens, "max_completion_tokens"
 	} else if req.MaxTokens != nil {
 		maxTok = *req.MaxTokens
 	}
 	if maxTok < 0 || (maxTok == 0 && (req.MaxTokens != nil || req.MaxCompletionTokens != nil)) {
 		event.Status = http.StatusBadRequest
 		event.Err = "max_tokens must be positive"
-		writeError(w, http.StatusBadRequest, "max_tokens must be a positive integer", "invalid_request_error", "", "max_tokens")
+		writeError(w, http.StatusBadRequest, maxParam+" must be a positive integer", "invalid_request_error", "", maxParam)
 		return
 	}
 	count := 1
@@ -268,7 +279,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	opts := duck.Options{Reasoning: reasoning, ForceTool: forceBuiltin,
 		NoBuiltins: forceBuiltin == "" && !hasSearch && !hasImage && (toolsActive || mode == choiceNone || rf.active())}
-	inputText := sysText
+	inputText := ""
 	for _, m := range messages {
 		inputText += m.Text()
 	}

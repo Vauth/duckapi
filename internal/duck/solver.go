@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/dop251/goja"
@@ -56,19 +55,18 @@ type solveResult struct {
 }
 
 // solver runs the DuckDuckGo challenge JavaScript in an embedded goja
-// runtime with the simulated browser environment from jsenv.js. A goja
-// runtime is not safe for concurrent use, so solves are serialised.
-type solver struct {
-	mu sync.Mutex
-	vm *goja.Runtime
-}
+// runtime with the simulated browser environment from jsenv.js. Each
+// solve gets a fresh runtime, so challenge code cannot pollute the
+// environment of the next solve through mutated globals or prototypes.
+type solver struct{}
 
 func newSolver() (*solver, error) {
+	// Validate the embedded environment once at startup.
 	vm := goja.New()
 	if _, err := vm.RunString(gojaPreamble + jsEnv + solveDriver); err != nil {
 		return nil, fmt.Errorf("solver init: %w", err)
 	}
-	return &solver{vm: vm}, nil
+	return &solver{}, nil
 }
 
 // solve executes one base64-encoded challenge and returns the payload fields
@@ -84,35 +82,36 @@ func (s *solver) solve(challengeB64, userAgent string, profile map[string]any) (
 		return nil, 0, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	timer := time.AfterFunc(60*time.Second, func() { s.vm.Interrupt("solver timeout") })
+	vm := goja.New()
+	if _, err := vm.RunString(gojaPreamble + jsEnv + solveDriver); err != nil {
+		return nil, 0, fmt.Errorf("solver init: %w", err)
+	}
+	timer := time.AfterFunc(60*time.Second, func() { vm.Interrupt("solver timeout") })
 	defer timer.Stop()
-	defer s.vm.ClearInterrupt()
+	defer vm.ClearInterrupt()
 
 	start := time.Now()
-	solveFn, ok := goja.AssertFunction(s.vm.Get("__solve"))
+	solveFn, ok := goja.AssertFunction(vm.Get("__solve"))
 	if !ok {
 		return nil, 0, fmt.Errorf("solver entry point missing")
 	}
-	if _, err := solveFn(goja.Undefined(), s.vm.ToValue(raw), s.vm.ToValue(userAgent), s.vm.ToValue(string(profileJSON))); err != nil {
+	if _, err := solveFn(goja.Undefined(), vm.ToValue(raw), vm.ToValue(userAgent), vm.ToValue(string(profileJSON))); err != nil {
 		return nil, 0, fmt.Errorf("challenge failed: %w", err)
 	}
 	deadline := start.Add(60 * time.Second)
-	for !s.vm.Get("__done").ToBoolean() {
+	for !vm.Get("__done").ToBoolean() {
 		if time.Now().After(deadline) {
 			return nil, 0, fmt.Errorf("challenge solve timed out")
 		}
-		if _, err := s.vm.RunString("void 0"); err != nil {
+		if _, err := vm.RunString("void 0"); err != nil {
 			return nil, 0, fmt.Errorf("challenge failed: %w", err)
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if e := s.vm.Get("__err"); !goja.IsNull(e) && !goja.IsUndefined(e) {
+	if e := vm.Get("__err"); !goja.IsNull(e) && !goja.IsUndefined(e) {
 		return nil, 0, fmt.Errorf("challenge failed: %s", e.String())
 	}
-	out := s.vm.Get("__out").String()
+	out := vm.Get("__out").String()
 	var result solveResult
 	if err := json.Unmarshal([]byte(out), &result); err != nil {
 		return nil, 0, fmt.Errorf("challenge returned invalid payload: %w", err)

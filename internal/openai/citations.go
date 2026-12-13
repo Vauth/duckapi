@@ -19,7 +19,7 @@ var citationRe = regexp.MustCompile(`<citation src="([\d,]+)"></citation>`)
 // several sources ("3,4"); each becomes its own annotation at the same
 // position.
 func applyCitations(text string, citations []duck.Citation) (string, []Annotation) {
-	if len(citations) == 0 || !strings.Contains(text, "<citation") {
+	if !strings.Contains(text, "<citation") {
 		return text, nil
 	}
 	byID := map[int]duck.Citation{}

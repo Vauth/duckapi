@@ -309,8 +309,15 @@ func Run(addr, modelName, version string, srv *openai.Server, httpSrv *http.Serv
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	srv.OnEvent = func(e openai.Event) { p.Send(EventMsg{Event: e}) }
 	errCh := make(chan error, 1)
-	go func() { errCh <- httpSrv.Serve(ln) }()
+	go func() {
+		err := httpSrv.Serve(ln)
+		errCh <- err
+		if err != nil && err != http.ErrServerClosed {
+			p.Quit()
+		}
+	}()
 	if _, err := p.Run(); err != nil {
+		_ = httpSrv.Close()
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

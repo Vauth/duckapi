@@ -2,8 +2,11 @@ package openai
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
+
+var schemaNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 // JSON mode emulation: response_format parsing, the instruction, and
 // extraction of the model's JSON reply.
@@ -41,8 +44,8 @@ func parseResponseFormat(raw json.RawMessage) (respFormat, string) {
 	case "json_object":
 		return respFormat{Type: "json_object"}, ""
 	case "json_schema":
-		if wire.JSONSchema.Name == "" {
-			return respFormat{}, "response_format json_schema requires a name"
+		if !schemaNameRe.MatchString(wire.JSONSchema.Name) {
+			return respFormat{}, "response_format json_schema name must match ^[a-zA-Z0-9_-]{1,64}$"
 		}
 		if len(wire.JSONSchema.Schema) == 0 {
 			return respFormat{}, "response_format json_schema requires a schema"

@@ -102,6 +102,14 @@ func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Messag
 			}
 		case "assistant":
 			text, _ := m.Text()
+			if m.Refusal != nil && *m.Refusal != "" && text == "" {
+				text = *m.Refusal
+			}
+			for _, c := range m.ToolCalls {
+				if c.Function.Name == "" || (c.Type != "" && c.Type != "function") {
+					return nil, "", "assistant tool_calls require a function name and type \"function\""
+				}
+			}
 			if m.FunctionCall != nil {
 				call := "[Called tool " + m.FunctionCall.Name + " with arguments " + m.FunctionCall.Arguments + "]"
 				if text != "" {
@@ -120,9 +128,15 @@ func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Messag
 			}
 			out = append(out, duck.Message{Role: "assistant", Content: text})
 		case "tool":
+			if m.ToolCallID == "" {
+				return nil, "", "tool messages require tool_call_id"
+			}
 			text, _ := m.Text()
 			out = append(out, duck.Message{Role: "user", Content: "Tool result for call " + m.ToolCallID + ": " + text})
 		case "function":
+			if m.Name == "" {
+				return nil, "", "function messages require name"
+			}
 			text, _ := m.Text()
 			out = append(out, duck.Message{Role: "user", Content: "Function result for " + m.Name + ": " + text})
 		case "user":

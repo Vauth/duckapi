@@ -154,7 +154,13 @@ func (f *shapeFilter) emit(out string) string {
 		}
 		if estimateTokens(out) > room {
 			cut, _ := truncateTokens(f.emitted+out, f.maxTok)
-			out = strings.TrimPrefix(cut, f.emitted)
+			// cut may trim trailing space off the emitted prefix at a
+			// word boundary; never re-emit what already went out.
+			if strings.HasPrefix(cut, f.emitted) {
+				out = cut[len(f.emitted):]
+			} else {
+				out = ""
+			}
 			f.done, f.finish = true, "length"
 		}
 	}

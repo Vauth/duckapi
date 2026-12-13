@@ -81,8 +81,11 @@ func (s *Server) Handler() http.Handler {
 // envelope: 405 for a known path with the wrong method, 404 otherwise.
 func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
-	case "/", "/healthz", "/v1/models", "/v1/chat/completions", "/admin/reset-session":
-		w.Header().Set("Allow", "GET, POST")
+	case "/", "/healthz", "/v1/models":
+		w.Header().Set("Allow", "GET")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed for this endpoint", "invalid_request_error", "", "")
+	case "/v1/chat/completions", "/admin/reset-session":
+		w.Header().Set("Allow", "POST")
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed for this endpoint", "invalid_request_error", "", "")
 	default:
 		if strings.HasPrefix(r.URL.Path, "/v1/models/") {
@@ -103,9 +106,6 @@ func requestID(next http.Handler) http.Handler {
 	})
 }
 
-// recoverJSON turns a handler panic into a JSON 500 instead of a dropped
-// connection. A panic after headers were sent cannot change the status;
-// the stream simply ends.
 // statusWriter records whether headers were sent, so panic recovery
 // never appends a JSON error to a stream that already started. Flush is
 // forwarded so streaming handlers keep their http.Flusher.
@@ -133,6 +133,9 @@ func (w *statusWriter) Flush() {
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// recoverJSON turns a handler panic into a JSON 500 instead of a dropped
+// connection. A panic after headers were sent cannot change the status;
+// the stream simply ends.
 func recoverJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sw := &statusWriter{ResponseWriter: w}
