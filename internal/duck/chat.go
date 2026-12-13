@@ -157,7 +157,7 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 				}
 				continue
 			}
-			return nil, errf("request failed: %s", c.scrub(err.Error()))
+			return nil, errWrap(err, "request failed: %s", c.scrub(err.Error()))
 		}
 		if retryStatuses[resp.StatusCode] && attempt == 0 && !streamed {
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))

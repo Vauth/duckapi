@@ -26,7 +26,7 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, errf("models response read: %v", err)
+		return nil, errWrap(err, "models response read: %v", err)
 	}
 	return parseModelList(body)
 }

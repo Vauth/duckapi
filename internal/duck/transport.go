@@ -82,7 +82,7 @@ func (c *Client) scrub(msg string) string {
 func (c *Client) do(req *http.Request) (*http.Response, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, errf("request failed: %s", c.scrub(err.Error()))
+		return nil, errWrap(err, "request failed: %s", c.scrub(err.Error()))
 	}
 	return resp, nil
 }

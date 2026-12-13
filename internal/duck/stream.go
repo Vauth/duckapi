@@ -84,7 +84,7 @@ func parseSSE(r io.Reader, onDelta func(string), onImage func(string)) (*Result,
 	}
 	res.Text = out.String()
 	if err := scanner.Err(); err != nil {
-		return res, errf("stream read: %v", err)
+		return res, errWrap(err, "stream read: %v", err)
 	}
 	return res, nil
 }

@@ -75,15 +75,25 @@ type Options struct {
 
 // Error is the only error type the client returns. Status carries the
 // upstream HTTP status when the error came from an upstream response.
+// Cause keeps the wrapped error reachable with errors.Is, so a client
+// disconnect still reads as context.Canceled through the wrapping.
 type Error struct {
 	Msg    string
 	Status int
+	Cause  error
 }
 
 func (e *Error) Error() string { return e.Msg }
 
+func (e *Error) Unwrap() error { return e.Cause }
+
 func errf(format string, args ...any) *Error {
 	return &Error{Msg: fmt.Sprintf(format, args...)}
+}
+
+// errWrap is errf with the underlying cause attached.
+func errWrap(cause error, format string, args ...any) *Error {
+	return &Error{Msg: fmt.Sprintf(format, args...), Cause: cause}
 }
 
 func errStatus(status int, format string, args ...any) *Error {

@@ -61,7 +61,7 @@ duckapi [--host 127.0.0.1] [--port 8080] [--model gpt-6-luna]
 | `--host` | Listen host (default `127.0.0.1`) |
 | `--port` | Listen port (default `8080`) |
 | `--model` | Default model when a request doesn't name one |
-| `--proxy` | Proxy for all upstream requests (`http`, `https`, `socks5`); `HTTPS_PROXY` / `HTTP_PROXY` are honoured when unset |
+| `--proxy` | Proxy for all upstream requests (`http`, `https`, `socks5`); `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` are honoured when unset, and `NO_PROXY` naming `duck.ai` disables the proxy |
 | `--api-key` | Require `Authorization: Bearer <key>` from clients (or set `DUCKAPI_API_KEY`) |
 | `--no-tui` | Disable the dashboard and log to stdout |
 | `--version` | Print the version and exit |

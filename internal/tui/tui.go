@@ -59,7 +59,7 @@ type model struct {
 	latency   time.Duration
 	width     int
 	height    int
-	onReset   func() (int, error)
+	onReset   func(context.Context) (int, error)
 	notice    string
 	noticeAt  time.Time
 	resetting bool
@@ -84,7 +84,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.noticeAt = time.Now()
 				reset := m.onReset
 				return m, func() tea.Msg {
-					_, err := reset()
+					_, err := reset(context.Background())
 					return resetMsg{err: err}
 				}
 			}
@@ -320,13 +320,22 @@ func Run(addr, modelName, version string, srv *openai.Server, httpSrv *http.Serv
 		_ = httpSrv.Close()
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(ctx)
+	shutdown(httpSrv)
 	if err := <-errCh; err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil
+}
+
+// shutdown drains the server for up to five seconds, then forces the
+// remaining connections closed. A stream still running at the deadline
+// is the operator's shutdown working as asked, not an error exit.
+func shutdown(httpSrv *http.Server) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(ctx); err != nil {
+		_ = httpSrv.Close()
+	}
 }
 
 // RunHeadless starts the HTTP server with plain log output and blocks until
@@ -357,7 +366,11 @@ func RunHeadless(addr, modelName, version string, srv *openai.Server, httpSrv *h
 	case err := <-errCh:
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return httpSrv.Shutdown(ctx)
+	// A second signal during the drain forces connections closed.
+	go func() {
+		<-sigCh
+		_ = httpSrv.Close()
+	}()
+	shutdown(httpSrv)
+	return nil
 }

@@ -6,7 +6,9 @@
 package duck
 
 import (
+	"context"
 	"os"
+	"strings"
 
 	tls_client "github.com/bogdanfinn/tls-client"
 )
@@ -101,9 +103,15 @@ func New(model, proxy string) (*Client, error) {
 // Reset fully rebuilds the session in place: fresh transport and cookie
 // jar, fresh keypair, and all session state cleared, so the next call
 // behaves exactly like a freshly started client. Manual only — nothing
-// in the client calls it in response to an upstream error.
-func (c *Client) Reset() (int, error) {
-	c.sem <- struct{}{}
+// in the client calls it in response to an upstream error. It queues
+// behind an in-flight chat like every session use; a caller whose
+// context ends while queued leaves the queue instead of resetting late.
+func (c *Client) Reset(ctx context.Context) (int, error) {
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return c.generation, ctx.Err()
+	}
 	defer func() { <-c.sem }()
 	hc, err := newTransport(c.proxy)
 	if err != nil {
@@ -128,11 +136,29 @@ func (c *Client) Reset() (int, error) {
 func (c *Client) Model() string { return c.model }
 
 // envProxy returns the first set proxy environment variable, or "".
+// NO_PROXY / no_proxy naming duck.ai (or a parent domain, or "*")
+// disables the proxy, matching the standard proxy environment rules.
 func envProxy() string {
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+	if noProxyFor("duck.ai") {
+		return ""
+	}
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
 		if v := os.Getenv(key); v != "" {
 			return v
 		}
 	}
 	return ""
+}
+
+func noProxyFor(host string) bool {
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		for _, entry := range strings.Split(os.Getenv(key), ",") {
+			entry = strings.TrimSpace(strings.ToLower(entry))
+			entry = strings.TrimPrefix(entry, ".")
+			if entry == "*" || entry == host || strings.HasSuffix(host, "."+entry) && entry != "" {
+				return true
+			}
+		}
+	}
+	return false
 }

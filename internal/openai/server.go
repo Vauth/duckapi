@@ -217,7 +217,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // automatically, in particular not in response to an upstream error.
 func (s *Server) handleResetSession(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	gen, err := s.Client.Reset()
+	gen, err := s.Client.Reset(r.Context())
 	status := http.StatusOK
 	if err != nil {
 		status = http.StatusInternalServerError

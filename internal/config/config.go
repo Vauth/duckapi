@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -37,14 +38,32 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&cfg.APIKey, "api-key", "", "when set, clients must send this key as a Bearer token")
 	fs.BoolVar(&cfg.NoTUI, "no-tui", false, "disable the terminal UI and log to stdout")
 	fs.BoolVar(&cfg.Version, "version", false, "print version and exit")
+	// Buffer the flag package output so help lands on stdout while
+	// parse errors stay on stderr, and list flags in the --form the
+	// README documents.
+	var out bytes.Buffer
+	fs.SetOutput(&out)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "duckapi — an OpenAI-compatible API for Duck.ai, in one Go binary\n\nUsage:\n")
-		fs.PrintDefaults()
+		fmt.Fprintf(&out, "duckapi — an OpenAI-compatible API for Duck.ai, in one Go binary\n\nUsage:\n")
+		fs.VisitAll(func(f *flag.Flag) {
+			name, usage := flag.UnquoteUsage(f)
+			if name != "" {
+				fmt.Fprintf(&out, "  --%s %s\n    \t%s", f.Name, name, usage)
+			} else {
+				fmt.Fprintf(&out, "  --%s\n    \t%s", f.Name, usage)
+			}
+			if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" {
+				fmt.Fprintf(&out, " (default %s)", f.DefValue)
+			}
+			fmt.Fprintln(&out)
+		})
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(os.Stdout, out.String())
 			return &Config{Help: true}, nil
 		}
+		fmt.Fprint(os.Stderr, out.String())
 		return nil, err
 	}
 	if fs.NArg() > 0 {
