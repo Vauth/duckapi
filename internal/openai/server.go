@@ -107,6 +107,10 @@ func writeError(w http.ResponseWriter, status int, message, typ, code, param str
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		writeError(w, http.StatusNotFound, "unknown endpoint", "invalid_request_error", "", "")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":    "duckapi",
 		"version": s.Version,
@@ -207,7 +211,6 @@ func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, fmt.Sprintf("the model %q does not exist", id), "invalid_request_error", "model_not_found", "model")
 }
 
-// upstreamError maps a client error to an HTTP status and OpenAI error type.
 // upstreamError maps a client error to an HTTP status, a client-facing
 // message, and the OpenAI error type and code. Upstream refusals are
 // named plainly: 451 means the service does not serve this network, and
@@ -294,9 +297,37 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	// Function tools are emulated at the gateway (see tools.go); the
 	// upstream built-in tools (web search, image generation) are declared
 	// with OpenAI built-in tool types and can be forced with tool_choice.
+	for _, tool := range req.Tools {
+		if tool.Type != "function" && tool.Type != "web_search" && tool.Type != "web_search_preview" && tool.Type != "image_generation" {
+			event.Status = http.StatusBadRequest
+			event.Err = "unsupported tool type"
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported tool type %q", tool.Type), "invalid_request_error", "", "tools")
+			return
+		}
+		if tool.Type == "function" && tool.Function.Name == "" {
+			event.Status = http.StatusBadRequest
+			event.Err = "tool name missing"
+			writeError(w, http.StatusBadRequest, "function tools require a name", "invalid_request_error", "", "tools")
+			return
+		}
+	}
 	fnTools, hasSearch, hasImage := splitTools(req.Tools)
 	forceBuiltin := forcedBuiltin(&req)
 	mode, forced := resolveToolChoice(&req)
+	if mode == choiceForced {
+		found := false
+		for _, tool := range fnTools {
+			if tool.Function.Name == forced {
+				found = true
+			}
+		}
+		if !found {
+			event.Status = http.StatusBadRequest
+			event.Err = "forced tool not found"
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("tool_choice names unknown tool %q", forced), "invalid_request_error", "", "tool_choice")
+			return
+		}
+	}
 	toolsActive := len(fnTools) > 0 && mode != choiceNone && forceBuiltin == ""
 	if toolsActive {
 		instr := toolInstructions(fnTools, mode, forced)
@@ -591,6 +622,7 @@ func mustJSON(v any) string {
 func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Message, sysText string, errMsg string) {
 	var systems []string
 	totalImages := 0
+	totalFiles := 0
 	for _, m := range msgs {
 		switch m.Role {
 		case "system", "developer":
@@ -615,7 +647,7 @@ func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Messag
 		case "tool":
 			text, _ := m.Text()
 			out = append(out, duck.Message{Role: "user", Content: "Tool result for call " + m.ToolCallID + ": " + text})
-		default:
+		case "user":
 			blocks, errStr := resolveBlocks(ctx, &m)
 			if errStr != "" {
 				return nil, "", errStr
@@ -624,11 +656,19 @@ func convertMessages(ctx context.Context, msgs []ChatMessage) (out []duck.Messag
 				if b.Kind == "image" {
 					totalImages++
 				}
+				if b.Kind == "file" {
+					totalFiles++
+				}
+			}
+			if totalFiles > 3 {
+				return nil, "", "a conversation can carry at most 3 files in total (upstream limit)"
 			}
 			if totalImages > 5 {
 				return nil, "", "a conversation can carry at most 5 images in total (upstream limit)"
 			}
 			out = append(out, duck.Message{Role: "user", Blocks: blocks})
+		default:
+			return nil, "", fmt.Sprintf("unsupported message role %q", m.Role)
 		}
 	}
 	if len(out) == 0 {
@@ -951,11 +991,6 @@ func splitRunes(s string, n int) []string {
 		out = append(out, string(runes[i:end]))
 	}
 	return out
-}
-
-// ServeHTTP lets Server be used directly as an http.Handler via Handler.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.Handler().ServeHTTP(w, r)
 }
 
 // NewHTTPServer builds the HTTP server with sane timeouts (no write timeout,

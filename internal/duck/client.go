@@ -328,7 +328,7 @@ func (c *Client) warmup(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	resp.Body.Close()
 	if err != nil {
 		return
@@ -352,7 +352,7 @@ func (c *Client) warmup(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	body, err = io.ReadAll(resp.Body)
+	body, err = io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	resp.Body.Close()
 	if err != nil || resp.StatusCode != 200 {
 		return
@@ -749,7 +749,7 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	if resp.StatusCode != 200 {
 		return nil, errStatus(resp.StatusCode, "models endpoint returned %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
 	}

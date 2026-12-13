@@ -33,6 +33,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if cfg.Help {
+		return nil
+	}
 	if cfg.Version {
 		fmt.Println("duckapi", version, "— https://github.com/Vauth/duckapi")
 		return nil

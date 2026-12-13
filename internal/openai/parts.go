@@ -12,7 +12,9 @@ import (
 	"image/png"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	neturl "net/url"
 	"path"
 	"regexp"
 	"strings"
@@ -116,6 +118,13 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	}
 	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
 		return duck.Block{}, "image_url must be an http(s) URL or a data URI"
+	}
+	if u, err := neturl.Parse(url); err != nil || u.Host == "" {
+		return duck.Block{}, "image_url is not a valid URL"
+	} else if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+		return duck.Block{}, "image_url must not point to a private or loopback address"
+	} else if u.Hostname() == "localhost" {
+		return duck.Block{}, "image_url must not point to a private or loopback address"
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

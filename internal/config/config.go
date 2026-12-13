@@ -2,8 +2,11 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"strconv"
 )
 
 // Config is the resolved server configuration.
@@ -15,10 +18,11 @@ type Config struct {
 	APIKey  string
 	NoTUI   bool
 	Version bool
+	Help    bool
 }
 
 // Addr returns the listen address.
-func (c *Config) Addr() string { return fmt.Sprintf("%s:%d", c.Host, c.Port) }
+func (c *Config) Addr() string { return net.JoinHostPort(c.Host, strconv.Itoa(c.Port)) }
 
 // Parse reads flags from args (os.Args[1:] in production).
 func Parse(args []string) (*Config, error) {
@@ -36,7 +40,13 @@ func Parse(args []string) (*Config, error) {
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return &Config{Help: true}, nil
+		}
 		return nil, err
+	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", cfg.Port)
