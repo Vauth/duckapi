@@ -380,7 +380,7 @@ func (c *Client) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	io.Copy(io.Discard, resp.Body)
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		return errStatus(resp.StatusCode, "status endpoint returned %d", resp.StatusCode)
@@ -603,7 +603,7 @@ func (c *Client) Chat(ctx context.Context, model string, messages []Message, opt
 			return nil, errf("request failed: %v", err)
 		}
 		if retryStatuses[resp.StatusCode] && attempt == 0 && !streamed {
-			io.Copy(io.Discard, resp.Body)
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
 			if rerr := c.retryRefresh(ctx); rerr != nil {
 				return nil, rerr
@@ -694,6 +694,10 @@ func parseSSE(r io.Reader, onDelta func(string), onImage func(string)) (*Result,
 			}
 		}
 		if msg != "" {
+			if out.Len()+len(msg) > 64<<20 {
+				res.Text = out.String()
+				return res, errf("stream exceeded size limit")
+			}
 			out.WriteString(msg)
 			if onDelta != nil {
 				onDelta(msg)
@@ -751,7 +755,7 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, err
+		return nil, errf("models response read: %v", err)
 	}
 	return parseModelList(body)
 }

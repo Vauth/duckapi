@@ -51,5 +51,8 @@ func Parse(args []string) (*Config, error) {
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", cfg.Port)
 	}
+	if cfg.Host == "" {
+		return nil, fmt.Errorf("host must not be empty")
+	}
 	return cfg, nil
 }

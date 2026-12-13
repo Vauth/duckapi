@@ -22,7 +22,7 @@ test:
 
 vet:
 	go vet ./...
-	gofmt -l .
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
 clean:
 	rm -rf dist

@@ -35,12 +35,58 @@ type ChatRequest struct {
 	FunctionCall        json.RawMessage `json:"function_call,omitempty"`
 	ReasoningEffort     string          `json:"reasoning_effort,omitempty"`
 	ResponseFormat      json.RawMessage `json:"response_format,omitempty"`
+	Modalities          []string        `json:"modalities,omitempty"`
+	Audio               *AudioParams    `json:"audio,omitempty"`
+	Metadata            json.RawMessage `json:"metadata,omitempty"`
+	Store               *bool           `json:"store,omitempty"`
+	ServiceTier         string          `json:"service_tier,omitempty"`
+	Prediction          json.RawMessage `json:"prediction,omitempty"`
 	User                string          `json:"user,omitempty"`
+}
+
+// AudioParams is the audio output configuration. The upstream cannot
+// produce audio, so the field is accepted and validated, and replies
+// carry audio:null (see README).
+type AudioParams struct {
+	Voice  string `json:"voice"`
+	Format string `json:"format"`
+}
+
+// AudioOutput is the audio payload of an assistant message. It is always
+// null from this gateway: the upstream produces text only.
+type AudioOutput struct {
+	ID         string `json:"id"`
+	Data       string `json:"data"`
+	ExpiresAt  int64  `json:"expires_at"`
+	Transcript string `json:"transcript"`
+}
+
+// Logprobs is the log-probability payload of a choice. It is always null
+// from this gateway: the upstream does not report token probabilities.
+type Logprobs struct {
+	Content []TokenLogprob `json:"content"`
+	Refusal []TokenLogprob `json:"refusal,omitempty"`
+}
+
+// TokenLogprob is one token's log probability entry.
+type TokenLogprob struct {
+	Token       string       `json:"token"`
+	Logprob     float64      `json:"logprob"`
+	Bytes       []int        `json:"bytes"`
+	TopLogprobs []TopLogprob `json:"top_logprobs"`
+}
+
+// TopLogprob is one alternative token entry.
+type TopLogprob struct {
+	Token   string  `json:"token"`
+	Logprob float64 `json:"logprob"`
+	Bytes   []int   `json:"bytes"`
 }
 
 // StreamOptions controls streaming responses.
 type StreamOptions struct {
-	IncludeUsage bool `json:"include_usage,omitempty"`
+	IncludeUsage       bool  `json:"include_usage,omitempty"`
+	IncludeObfuscation *bool `json:"include_obfuscation,omitempty"`
 }
 
 // ChatMessage is one message in a chat request or response.
@@ -52,7 +98,8 @@ type ChatMessage struct {
 	ToolCalls    []ToolCall        `json:"tool_calls,omitempty"`
 	FunctionCall *ToolCallFunction `json:"function_call,omitempty"`
 	ToolCallID   string            `json:"tool_call_id,omitempty"`
-	Annotations  []Annotation      `json:"annotations,omitempty"`
+	Annotations  []Annotation      `json:"annotations"`
+	Audio        *AudioOutput      `json:"audio"`
 }
 
 // Annotation is a citation attached to an assistant message.
@@ -142,6 +189,7 @@ type ChatCompletion struct {
 type Choice struct {
 	Index        int         `json:"index"`
 	Message      ChatMessage `json:"message"`
+	Logprobs     *Logprobs   `json:"logprobs"`
 	FinishReason string      `json:"finish_reason"`
 }
 
@@ -161,13 +209,14 @@ type ChatChunk struct {
 	Created int64         `json:"created"`
 	Model   string        `json:"model"`
 	Choices []ChunkChoice `json:"choices"`
-	Usage   *Usage        `json:"usage,omitempty"`
+	Usage   *Usage        `json:"usage"`
 }
 
 // ChunkChoice is one choice inside a streaming chunk.
 type ChunkChoice struct {
 	Index        int        `json:"index"`
 	Delta        ChunkDelta `json:"delta"`
+	Logprobs     *Logprobs  `json:"logprobs"`
 	FinishReason *string    `json:"finish_reason"`
 }
 
@@ -179,6 +228,7 @@ type ChunkDelta struct {
 	ToolCalls    []ChunkToolCall   `json:"tool_calls,omitempty"`
 	FunctionCall *ToolCallFunction `json:"function_call,omitempty"`
 	Annotations  []Annotation      `json:"annotations,omitempty"`
+	Audio        *AudioOutput      `json:"audio,omitempty"`
 }
 
 // ChunkToolCall is a tool call inside a streaming delta.

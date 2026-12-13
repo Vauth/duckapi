@@ -73,11 +73,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
-		case "q", "ctrl+c":
+		case "q", "Q", "ctrl+c":
 			return m, tea.Quit
-		case "c":
+		case "c", "C":
 			m.events = nil
-		case "r":
+		case "r", "R":
 			if m.onReset != nil && !m.resetting {
 				m.resetting = true
 				m.notice = "resetting session…"
@@ -163,7 +163,7 @@ func (m model) View() string {
 		fmt.Sprintf("  v%s · uptime %s", m.version, time.Since(m.started).Round(time.Second)))
 	sections = append(sections, ansi.Truncate(title, effW, "…"))
 	subtitle := fmt.Sprintf("OpenAI-compatible gateway for Duck.ai · listening on http://%s/v1 · default model %s",
-		m.addr, m.modelName)
+		cleanText(m.addr), cleanText(m.modelName))
 	if !tiny {
 		sections = append(sections, wrap.Render(subtitle))
 	}
@@ -215,7 +215,11 @@ func (m model) View() string {
 	for _, e := range events {
 		lines = append(lines, formatEvent(e, compact, effW-8))
 	}
-	sections = append(sections, styleLog.Width(effW-6).Render(strings.Join(lines, "\n")))
+	logW := effW - 6
+	if logW < 4 {
+		logW = 4
+	}
+	sections = append(sections, styleLog.Width(logW).Render(strings.Join(lines, "\n")))
 	footer := "q quit · c clear log · r reset session"
 	if m.notice != "" {
 		footer += " — " + m.notice
@@ -232,7 +236,23 @@ func (m model) View() string {
 	return strings.Join(outLines, "\n")
 }
 
+// cleanText strips control characters (including ANSI escape sequences)
+// from request-derived strings before they reach the terminal or the log,
+// so a crafted model name or error cannot inject terminal controls.
+func cleanText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func formatEvent(e openai.Event, compact bool, budget int) string {
+	e.Method = cleanText(e.Method)
+	e.Path = cleanText(e.Path)
+	e.Model = cleanText(e.Model)
+	e.Err = cleanText(e.Err)
 	status := statusStyle(e.Status).Render(fmt.Sprintf("%d", e.Status))
 	lat := e.Latency.Round(time.Millisecond).String()
 	var line string
@@ -306,10 +326,10 @@ func Run(addr, modelName, version string, srv *openai.Server, httpSrv *http.Serv
 func RunHeadless(addr, modelName, version string, srv *openai.Server, httpSrv *http.Server) error {
 	srv.OnEvent = func(e openai.Event) {
 		line := fmt.Sprintf("%s %-4s %-24s %-18s %d %s",
-			e.Time.Format("15:04:05"), e.Method, e.Path, e.Model, e.Status,
+			e.Time.Format("15:04:05"), cleanText(e.Method), cleanText(e.Path), cleanText(e.Model), e.Status,
 			e.Latency.Round(time.Millisecond))
 		if e.Err != "" {
-			line += "  " + e.Err
+			line += "  " + cleanText(e.Err)
 		}
 		fmt.Println(line)
 	}

@@ -102,7 +102,7 @@ func resolveBlocks(ctx context.Context, m *ChatMessage) ([]duck.Block, string) {
 }
 
 func resolveImage(ctx context.Context, url string) (duck.Block, string) {
-	if strings.HasPrefix(url, "data:") {
+	if len(url) >= 5 && strings.EqualFold(url[:5], "data:") {
 		mt, b64, ok := splitDataURI(url)
 		if !ok || !imageMimes[mt] {
 			return duck.Block{}, "image data URI must be png, jpeg, webp or gif"
@@ -144,7 +144,7 @@ func resolveImage(ctx context.Context, url string) (duck.Block, string) {
 	if err != nil || len(data) > maxPartBytes {
 		return duck.Block{}, "image is larger than 10 MB or could not be read"
 	}
-	mt := resp.Header.Get("Content-Type")
+	mt := strings.ToLower(resp.Header.Get("Content-Type"))
 	if i := strings.Index(mt, ";"); i >= 0 {
 		mt = strings.TrimSpace(mt[:i])
 	}
@@ -170,6 +170,13 @@ func imageBlock(mt string, data []byte) (duck.Block, string) {
 		uri := "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(data)
 		return duck.Block{Kind: "image", MimeType: mt, DataURI: uri}, ""
 	case "image/jpeg", "image/gif":
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return duck.Block{}, "image could not be decoded"
+		}
+		if cfg.Width > 16384 || cfg.Height > 16384 || int64(cfg.Width)*int64(cfg.Height) > 64<<20 {
+			return duck.Block{}, "image dimensions are too large"
+		}
 		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return duck.Block{}, "image could not be decoded"
@@ -221,19 +228,26 @@ func resolveFile(filename, fileData string) (duck.Block, string) {
 	if len(data) > 5<<20 {
 		return duck.Block{}, "file is larger than the upstream's 5 MB limit"
 	}
-	return duck.Block{Kind: "file", MimeType: mt, Base64: b64, Filename: filename}, ""
+	if !bytes.HasPrefix(data, []byte("%PDF-")) {
+		return duck.Block{}, "file is not a valid PDF"
+	}
+	return duck.Block{Kind: "file", MimeType: mt, Base64: base64.StdEncoding.EncodeToString(data), Filename: filename}, ""
 }
 
 func splitDataURI(uri string) (mime, b64 string, ok bool) {
-	rest, found := strings.CutPrefix(uri, "data:")
-	if !found {
+	if len(uri) < 5 || !strings.EqualFold(uri[:5], "data:") {
 		return "", "", false
 	}
+	rest := uri[5:]
 	head, data, found := strings.Cut(rest, ",")
-	if !found || !strings.HasSuffix(head, ";base64") {
+	if !found || !strings.HasSuffix(strings.ToLower(head), ";base64") {
 		return "", "", false
 	}
-	return strings.TrimSuffix(head, ";base64"), data, true
+	mt := strings.TrimSuffix(head, head[len(head)-len(";base64"):])
+	if i := strings.Index(mt, ";"); i >= 0 {
+		mt = mt[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(mt)), data, true
 }
 
 func checkBase64Size(b64 string) string {
@@ -250,7 +264,7 @@ func mapReasoning(effort string) (string, string) {
 	switch effort {
 	case "", "none":
 		return "none", ""
-	case "minimal", "low", "medium", "high":
+	case "minimal", "low", "medium", "high", "xhigh":
 		return "low", ""
 	default:
 		return "", fmt.Sprintf("reasoning_effort %q is not a valid value", effort)
@@ -329,9 +343,6 @@ func applyCitations(text string, citations []duck.Citation) (string, []Annotatio
 		last = m[1]
 	}
 	out.WriteString(text[last:])
-	if len(anns) == 0 {
-		return text, nil
-	}
 	return out.String(), anns
 }
 
@@ -474,6 +485,9 @@ func parseStops(raw json.RawMessage) ([]string, string) {
 	}
 	var many []string
 	if json.Unmarshal(raw, &many) == nil {
+		if len(many) > 4 {
+			return nil, "stop can carry at most 4 sequences"
+		}
 		out := make([]string, 0, len(many))
 		for _, s := range many {
 			if s != "" {
@@ -518,6 +532,9 @@ func truncateTokens(text string, max int) (string, bool) {
 	cut := lo
 	for cut > 0 && runes[cut-1] != ' ' && runes[cut-1] != '\n' && runes[cut-1] != '\t' {
 		cut--
+	}
+	if cut == 0 {
+		cut = lo
 	}
 	return strings.TrimRight(string(runes[:cut]), " \n\t"), true
 }
@@ -568,8 +585,15 @@ func parseResponseFormat(raw json.RawMessage) (respFormat, string) {
 	case "json_object":
 		return respFormat{Type: "json_object"}, ""
 	case "json_schema":
+		if wire.JSONSchema.Name == "" {
+			return respFormat{}, "response_format json_schema requires a name"
+		}
 		if len(wire.JSONSchema.Schema) == 0 {
 			return respFormat{}, "response_format json_schema requires a schema"
+		}
+		var schemaObj map[string]json.RawMessage
+		if json.Unmarshal(wire.JSONSchema.Schema, &schemaObj) != nil {
+			return respFormat{}, "response_format json_schema schema must be a JSON object"
 		}
 		return respFormat{Type: "json_schema", Name: wire.JSONSchema.Name,
 			Schema: wire.JSONSchema.Schema}, ""
@@ -648,9 +672,11 @@ func (f *shapeFilter) feed(delta string) string {
 	}
 	f.pending += delta
 	if out, hit := applyStops(f.pending, f.stops); hit {
-		f.done, f.finish = true, "stop"
-		f.emitted += out
 		f.pending = ""
+		out = f.emit(out)
+		if !f.done {
+			f.done, f.finish = true, "stop"
+		}
 		return out
 	}
 	keep := f.holdback()

@@ -23,20 +23,25 @@ const (
 	choiceForced
 )
 
-// resolveToolChoice interprets the request's tool_choice field.
-func resolveToolChoice(req *ChatRequest) (toolChoiceMode, string) {
+// resolveToolChoice interprets the request's tool_choice field. The
+// third return value is an error message for a malformed value, ""
+// on success: an unknown string or shape is a client error, never a
+// silent fall-back to auto.
+func resolveToolChoice(req *ChatRequest) (toolChoiceMode, string, string) {
 	if len(req.ToolChoice) == 0 || string(req.ToolChoice) == "null" {
-		return choiceAuto, ""
+		return choiceAuto, "", ""
 	}
 	var s string
 	if err := json.Unmarshal(req.ToolChoice, &s); err == nil {
 		switch s {
+		case "auto":
+			return choiceAuto, "", ""
 		case "none":
-			return choiceNone, ""
+			return choiceNone, "", ""
 		case "required":
-			return choiceRequired, ""
+			return choiceRequired, "", ""
 		default:
-			return choiceAuto, ""
+			return choiceAuto, "", fmt.Sprintf("tool_choice %q is not a valid value", s)
 		}
 	}
 	var obj struct {
@@ -45,10 +50,15 @@ func resolveToolChoice(req *ChatRequest) (toolChoiceMode, string) {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	if err := json.Unmarshal(req.ToolChoice, &obj); err == nil && obj.Function.Name != "" {
-		return choiceForced, obj.Function.Name
+	if err := json.Unmarshal(req.ToolChoice, &obj); err == nil {
+		if obj.Type == "function" && obj.Function.Name != "" {
+			return choiceForced, obj.Function.Name, ""
+		}
+		if obj.Type == "web_search" || obj.Type == "web_search_preview" || obj.Type == "image_generation" {
+			return choiceAuto, "", ""
+		}
 	}
-	return choiceAuto, ""
+	return choiceAuto, "", "tool_choice must be \"auto\", \"none\", \"required\" or an object naming a tool"
 }
 
 // toolInstructions renders the system instruction describing the tools and
